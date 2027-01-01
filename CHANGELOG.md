@@ -7,18 +7,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+Version 7 is a rewrite of the program in Rust (`crates/`). The C++ sources are gone.
+
 ### Added
 
+- `seedvr2` processor: SeedVR2 one-step diffusion video restoration through ONNX Runtime, with overlapping clips, tiling and a wavelet colour fix.
+- `onnx` processor: any single-image upscaling model in ONNX format (CUDA, TensorRT, DirectML or CPU).
+- 16-bit frames inside the pipeline, so sources with more than 8 bits keep their precision through the ONNX processors.
+- With only `-w` or only `-h`, the other side keeps the shape of the source.
+- `scripts/package-windows.sh` builds a self-contained Windows folder and zip.
 - Option to recalculate the PTS.
 - Real-ESRGAN models `realesr-general-x4v3` and `realesr-general-wdn-x4v3` (#1319).
 - (Video2X Qt6) Korean translation.
 
 ### Changed
 
+- Source timestamps are kept by default; `--recalculate-pts` restores a constant frame rate.
+- Default quality when no encoder option is given: CRF 17 for `libx264`, 18 for `libx265`, 24 for `libsvtav1`.
+- H.264 output of a source with more than 8 bits defaults to 8-bit.
+- The build uses Cargo; CMake only builds the ncnn helper library. Supported toolchains: MSYS2 UCRT64 on Windows, FFmpeg 8 or newer on Linux.
 - Separate audio and subtitle stream copying options.
+
+### Removed
+
+- The C++ library and headers (`libvideo2x`), the Boost and spdlog submodules, the container image, AppImage, Arch and Debian packaging, and the mdBook documentation (now `docs/*.md`).
 
 ### Fixed
 
+- Crash on exit after `--list-devices`.
+- Crash when Ctrl+C is pressed a second time; it now ends the program with exit code 130.
+- Wrong NVIDIA driver version in the device list.
+- Console code page left changed after exit on Windows.
 - Null pointer dereference in Real-ESRGAN, Real-CUGAN, and RIFE processors when frame conversion fails.
 - Vulkan hardware device context leak on error paths in libplacebo filter initialization.
 - Incorrect spdlog format string using printf-style specifiers instead of fmt-style placeholders.

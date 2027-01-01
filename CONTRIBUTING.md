@@ -73,25 +73,18 @@ All changes must be documented in the `CHANGELOG.md` file. The changelog must ad
 
 ## Coding Standards
 
-All code contributions must strictly follow the coding standards outlined in this section. These standards help maintain code quality, readability, and consistency throughout the project. Before submitting any code changes, ensure your code adheres to these guidelines.
+Following these standards keeps the codebase consistent and easy to review.
 
-### C++ Code Style
+### Rust
 
-C++ code must follow the [Google C++ Style Guide](https://google.github.io/styleguide/cppguide.html). This ensures consistency and readability across the codebase. Additionally:
+- Format with `cargo fmt --all` (settings in `rustfmt.toml`).
+- `cargo clippy --locked --workspace --all-targets -- -D warnings` must pass.
+- `cargo test --locked --workspace` must pass. Add a regression test with each bug fix where practical.
+- `unsafe` is for the FFmpeg and ncnn boundaries; keep it inside the wrappers (`ff.rs`, the `processors` modules) and say why each block is sound.
 
-- Use smart pointers (`std::unique_ptr`, `std::shared_ptr`) instead of raw pointers wherever possible.
-- Use `#pragma once` for header guards.
-- Use `#include` directives in the following order:
-  1. Related header files
-  2. C++ standard library headers
-  3. Third-party library headers
-  4. Project-specific headers
-- Never check pointers with implicit conversion to `bool`; always perform an explicit comparison with `nullptr`.
-- Always set pointers to `nullptr` after freeing the associated memory.
+### C++
 
-### Code Formatting
-
-All C++ code must be formatted using `clang-format` with the project's `.clang-format` configuration file before submitting a pull request. This helps maintain a uniform code style.
+The only C++ in the tree is the ncnn shim in `crates/video2x-ncnn-sys/native`. Format it with `clang-format` using the project's `.clang-format` file.
 
 ## Submitting a Pull Request
 

@@ -1,5 +1,6 @@
 Video2X
-Copyright (C) 2018-2024 K4YT3X and contributors.
+Copyright (C) 2018-2025 K4YT3X and contributors.
+Rust port and additions copyright (C) 2027 their authors.
 
 This product depends on FFmpeg, which is available under the GNU Lesser General Public License 2.1.
 The source code can be found at https://github.com/FFmpeg/FFmpeg.
@@ -18,3 +19,13 @@ The source code can be found at https://github.com/nihui/rife-ncnn-vulkan.
 
 This product depends on ncnn, which is available under the BSD 3-Clause License.
 The source code can be found at https://github.com/Tencent/ncnn.
+
+The SeedVR2 processor follows the SeedVR reference implementation, which is available under the
+Apache License 2.0. The source code can be found at https://github.com/ByteDance-Seed/SeedVR.
+The SeedVR2 model files are not part of this product; they are available under the Apache License 2.0.
+
+This product can load ONNX Runtime at run time, which is available under the MIT License.
+The source code can be found at https://github.com/microsoft/onnxruntime.
+
+The Rust crates this product is built from are listed in Cargo.lock, each under its own licence
+(MIT, Apache-2.0 or compatible).

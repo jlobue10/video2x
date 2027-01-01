@@ -2,178 +2,151 @@ name: Build
 
 on:
   push:
-    paths:
-      - ".github/workflows/build.yml"
-      - "include/**"
-      - "src/**"
-      - "tools/**"
-      - "third_party/**"
-      - "CMakeLists.txt"
+    branches:
+      - master
+      - rust-port
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
   pull_request:
-    paths:
-      - ".github/workflows/build.yml"
-      - "include/**"
-      - "src/**"
-      - "tools/**"
-      - "third_party/**"
-      - "CMakeLists.txt"
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
   workflow_dispatch:
 
-jobs:
-  ubuntu:
-    runs-on: ubuntu-latest
-    env:
-      DEBIAN_FRONTEND: noninteractive
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v6
-        with:
-          submodules: recursive
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
 
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  linux:
+    name: Linux (Arch container)
+    runs-on: ubuntu-latest
+    container: archlinux:base-devel
+    steps:
       - name: Install dependencies
         run: |
-          git submodule update --init --recursive
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            libavcodec-dev \
-            libavdevice-dev \
-            libavfilter-dev \
-            libavformat-dev \
-            libavutil-dev \
-            libswscale-dev \
-            libvulkan-dev \
-            glslang-tools \
-            libomp-dev \
-            libboost-program-options-dev
+          pacman -Syu --noconfirm --needed \
+            git rust clang cmake ninja pkgconf ffmpeg glslang vulkan-headers vulkan-icd-loader
 
-      - name: Build Video2X
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Fetch submodules
         run: |
-          mkdir -p /tmp/build /tmp/install
-          cmake -B /tmp/build -S . -DCMAKE_BUILD_TYPE=Debug \
-            -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ \
-            -DVIDEO2X_USE_EXTERNAL_NCNN=OFF -DVIDEO2X_USE_EXTERNAL_SPDLOG=OFF \
-            -DINSTALL_BIN_DESTINATION=. -DINSTALL_INCLUDE_DESTINATION=include \
-            -DINSTALL_LIB_DESTINATION=. -DINSTALL_MODEL_DESTINATION=. \
-            -DCMAKE_INSTALL_PREFIX=/tmp/install
-          cmake --build /tmp/build --config Debug --target install
+          git config --global --add safe.directory '*'
+          git submodule update --init --depth 1
+          git -C third_party/ncnn submodule update --init --depth 1 glslang
+
+      - name: Cache cargo
+        uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: linux-cargo-${{ hashFiles('Cargo.lock', 'crates/video2x-ncnn-sys/**', '.gitmodules') }}
+          restore-keys: linux-cargo-
+
+      - name: Check formatting
+        run: cargo fmt --all --check
+
+      - name: Lint
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+
+      - name: Test
+        run: cargo test --locked --workspace
+
+      - name: Build
+        run: cargo build --locked --release --workspace
+
+      - name: Smoke test
+        run: |
+          ./target/release/video2x --version
+          ./target/release/video2x --help > /dev/null
+
+      - name: Collect files
+        run: |
+          # Programs only: they link against this container's FFmpeg, and the
+          # models are in the repository.
+          mkdir -p dist/video2x-linux-x64
+          cp target/release/video2x target/release/libvideo2x_ncnn.so dist/video2x-linux-x64/
+          if [ -f target/release/video2x-gui ]; then cp target/release/video2x-gui dist/video2x-linux-x64/; fi
+          cp LICENSE NOTICE README.md dist/video2x-linux-x64/
+          tar -C dist -czf video2x-linux-x64.tar.gz video2x-linux-x64
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v6
         with:
-          name: video2x-nightly-linux-amd64
-          path: /tmp/install
+          name: video2x-nightly-linux-x64
+          path: video2x-linux-x64.tar.gz
 
   windows:
+    name: Windows (MSYS2 UCRT64)
     runs-on: windows-latest
+    defaults:
+      run:
+        shell: msys2 {0}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v6
+
+      - name: Set up MSYS2
+        uses: msys2/setup-msys2@v2
         with:
-          submodules: recursive
+          msystem: UCRT64
+          update: true
+          install: git zip
+          pacboy: >-
+            rust:p
+            gcc:p
+            clang:p
+            cmake:p
+            ninja:p
+            pkgconf:p
+            ffmpeg:p
+            glslang:p
 
-      - name: Install Vulkan SDK
-        uses: humbletim/setup-vulkan-sdk@v1.2.1
+      - name: Fetch submodules
+        run: |
+          git submodule update --init --depth 1
+          git -C third_party/ncnn submodule update --init --depth 1 glslang
+
+      - name: Cache cargo
+        uses: actions/cache@v5
         with:
-          vulkan-query-version: 1.4.304.1
-          vulkan-components: Vulkan-Headers, Vulkan-Loader, Glslang, SPIRV-Tools, SPIRV-Headers
-          vulkan-use-cache: true
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: windows-cargo-${{ hashFiles('Cargo.lock', 'crates/video2x-ncnn-sys/**', '.gitmodules') }}
+          restore-keys: windows-cargo-
 
-      - name: Install dependencies
-        shell: pwsh
+      - name: Test
         run: |
-          $ffmpegVersion = "7.1"
-          $ncnnVersion = "20241226"
+          export LIBCLANG_PATH="$(cygpath -m "$MINGW_PREFIX/bin")"
+          cargo test --locked --workspace
 
-          git submodule update --init --recursive
-
-          curl -Lo ffmpeg-shared.zip "https://github.com/GyanD/codexffmpeg/releases/download/$ffmpegVersion/ffmpeg-$ffmpegVersion-full_build-shared.zip"
-          Expand-Archive -Path ffmpeg-shared.zip -DestinationPath third_party
-          Rename-Item -Path "third_party/ffmpeg-$ffmpegVersion-full_build-shared" -NewName ffmpeg-shared
-
-          curl -Lo ncnn-shared.zip "https://github.com/Tencent/ncnn/releases/download/$ncnnVersion/ncnn-$ncnnVersion-windows-vs2022-shared.zip"
-          Expand-Archive -Path ncnn-shared.zip -DestinationPath third_party
-          Rename-Item -Path "third_party/ncnn-$ncnnVersion-windows-vs2022-shared" -NewName ncnn-shared
-
-      - name: Build Video2X
-        shell: pwsh
+      - name: Build
         run: |
-          cmake -S . -B build `
-            -DVIDEO2X_USE_EXTERNAL_NCNN=OFF -DVIDEO2X_USE_EXTERNAL_SPDLOG=OFF -DVIDEO2X_USE_EXTERNAL_BOOST=OFF `
-            -DCMAKE_BUILD_TYPE=Debug -DCMAKE_INSTALL_PREFIX=build/video2x_install
-          cmake --build build --config Debug --parallel --target install
+          export LIBCLANG_PATH="$(cygpath -m "$MINGW_PREFIX/bin")"
+          cargo build --locked --release --workspace
+
+      - name: Package
+        run: scripts/package-windows.sh dist
+
+      - name: Smoke test the package
+        run: |
+          cd dist/video2x-*-windows-x64
+          PATH="/c/Windows/System32" ./video2x.exe --version
+          PATH="/c/Windows/System32" ./video2x.exe --help > /dev/null
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v6
         with:
-          name: video2x-nightly-windows-amd64
-          path: build/video2x_install
-
-  container:
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v6
-
-      - uses: mr-smithers-excellent/docker-build-push@v6
-        name: Build the Docker image
-        with:
-          registry: ghcr.io
-          dockerfile: packaging/docker/Dockerfile
-          image: video2x
-          tags: latest
-          pushImage: false
-
-  appimage:
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v6
-
-      - name: Install dependencies
-        run: |
-          git submodule update --init --recursive
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            build-essential cmake clang pkg-config ninja-build curl file fuse \
-            libavcodec-dev \
-            libavdevice-dev \
-            libavfilter-dev \
-            libavformat-dev \
-            libavutil-dev \
-            libswscale-dev \
-            libvulkan-dev \
-            glslang-tools \
-            libomp-dev \
-            libboost-program-options1.83-dev \
-            libboost-program-options1.83.0 \
-            libspdlog-dev
-
-      - name: Build Video2X
-        run: |
-          cmake -G Ninja -B build -S . \
-            -DVIDEO2X_USE_EXTERNAL_NCNN=OFF \
-            -DNCNN_BUILD_SHARED_LIBS=ON \
-            -DCMAKE_CXX_COMPILER=clang++ \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DNCNN_AVX512=OFF \
-            -DCMAKE_INSTALL_PREFIX=AppDir/usr
-          cmake --build build --config Release --target install --parallel
-
-      - name: Build AppImage
-        run: |
-          sudo curl -Lo /usr/local/bin/linuxdeploy \
-            https://github.com/linuxdeploy/linuxdeploy/releases/download/continuous/linuxdeploy-x86_64.AppImage
-          sudo chmod +x /usr/local/bin/linuxdeploy
-          LD_LIBRARY_PATH=AppDir/usr/lib linuxdeploy \
-            --appdir AppDir \
-            --executable AppDir/usr/bin/video2x \
-            --exclude-library "libvulkan.so.1" \
-            --desktop-file packaging/appimage/video2x.desktop \
-            --icon-file packaging/appimage/video2x.png \
-            --output appimage
-
-      - name: Upload artifacts
-        uses: actions/upload-artifact@v6
-        with:
-          name: Video2X-x86_64.AppImage
-          path: Video2X-x86_64.AppImage
+          name: video2x-nightly-windows-x64
+          path: dist/video2x-*-windows-x64
