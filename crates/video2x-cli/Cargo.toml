@@ -1,0 +1,23 @@
+[package]
+name = "video2x"
+description = "Video2X command line interface: machine learning video upscaling and frame interpolation"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "video2x"
+path = "src/main.rs"
+
+[features]
+default = ["ncnn"]
+ncnn = ["video2x-core/ncnn"]
+
+[dependencies]
+video2x-core = { path = "../video2x-core", default-features = false }
+clap = { version = "4", features = ["derive", "wrap_help"] }
+ctrlc = "3"
+libc.workspace = true
+log = { workspace = true, features = ["std"] }

@@ -1,0 +1,290 @@
+mod args;
+mod logger;
+mod term;
+
+use std::io::Write;
+use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use clap::Parser;
+use video2x_core::{ff, processors, State, VideoProcessor};
+
+use args::{Cli, LogLevel, ProcessorArg};
+
+/// Wall-clock time spent processing, excluding pauses.
+struct Stopwatch {
+    started: Instant,
+    paused_at: Option<Instant>,
+    paused_total: Duration,
+}
+
+impl Stopwatch {
+    fn start() -> Self {
+        Stopwatch { started: Instant::now(), paused_at: None, paused_total: Duration::ZERO }
+    }
+
+    fn pause(&mut self) {
+        if self.paused_at.is_none() {
+            self.paused_at = Some(Instant::now());
+        }
+    }
+
+    fn resume(&mut self) {
+        if let Some(at) = self.paused_at.take() {
+            self.paused_total += at.elapsed();
+        }
+    }
+
+    fn elapsed(&self) -> Duration {
+        let end = self.paused_at.unwrap_or_else(Instant::now);
+        end.duration_since(self.started).saturating_sub(self.paused_total)
+    }
+}
+
+fn hms(total_secs: u64) -> String {
+    format!("{:02}:{:02}:{:02}", total_secs / 3600, (total_secs % 3600) / 60, total_secs % 60)
+}
+
+/// One-line progress text.
+fn progress_line(processed: i64, total: i64, elapsed: Duration) -> String {
+    let secs = elapsed.as_secs_f64();
+    let fps = if secs > 0.0 { processed as f64 / secs } else { 0.0 };
+    let mut line = if total > 0 {
+        let pct = (processed as f64 * 100.0 / total as f64).min(100.0);
+        format!("frame={processed}/{total} ({pct:.2}%)")
+    } else {
+        format!("frame={processed}")
+    };
+    line.push_str(&format!("; fps={fps:.2}; elapsed={}", hms(elapsed.as_secs())));
+    if total > 0 && fps > 0.0 {
+        let remaining = ((total - processed).max(0) as f64 / fps).round() as u64;
+        line.push_str(&format!("; remaining={}", hms(remaining)));
+    }
+    line
+}
+
+fn list_devices() -> u8 {
+    match processors::list_devices() {
+        Ok(devices) if devices.is_empty() => {
+            log::error!("No Vulkan devices found.");
+            1
+        }
+        Ok(devices) => {
+            for d in devices {
+                println!("{}. {}", d.index, d.name);
+                println!("\tType: {}", d.kind.label());
+                println!("\tVulkan API Version: {}.{}.{}", d.api_version.0, d.api_version.1, d.api_version.2);
+                println!("\tDriver Version: {}.{}.{}", d.driver_version.0, d.driver_version.1, d.driver_version.2);
+                println!("\tDevice ID: {:#x}", d.device_id);
+            }
+            0
+        }
+        Err(e) => {
+            log::error!("{e}");
+            1
+        }
+    }
+}
+
+/// Check the selected Vulkan device and report which one is used.
+fn check_device(index: u32) -> bool {
+    let devices = match processors::list_devices() {
+        Ok(d) => d,
+        // No inference backend in this build; libplacebo picks its own device.
+        Err(_) => return true,
+    };
+    match devices.iter().find(|d| d.index == index) {
+        Some(d) => {
+            log::info!("Using Vulkan device: {} ({:#x})", d.name, d.device_id);
+            if d.kind == processors::DeviceKind::Cpu {
+                log::warn!("The selected Vulkan device is a CPU device.");
+            }
+            true
+        }
+        None => {
+            log::error!(
+                "Invalid Vulkan device ID {index} specified; {} device(s) available (see --list-devices).",
+                devices.len()
+            );
+            false
+        }
+    }
+}
+
+fn run() -> u8 {
+    term::init_console();
+    let cli = Cli::parse();
+    logger::init(cli.log_level);
+
+    if cli.list_devices {
+        return list_devices();
+    }
+
+    log::info!("Video2X version {}", video2x_core::VERSION);
+
+    let (proc_cfg, enc_cfg) = match (cli.processor_config(), cli.encoder_config()) {
+        (Ok(p), Ok(e)) => (p, e),
+        (Err(e), _) | (_, Err(e)) => {
+            log::error!("{e}");
+            return 1;
+        }
+    };
+    if !ff::encoder_exists(&enc_cfg.codec) {
+        log::error!("Invalid encoder '{}'.", enc_cfg.codec);
+        return 1;
+    }
+    if let Some(name) = &enc_cfg.pix_fmt {
+        if ff::pix_fmt_by_name(name).is_none() {
+            log::error!("Invalid pixel format '{name}'.");
+            return 1;
+        }
+    }
+    if cli.hwaccel != "none" && ff::hw_device_type_by_name(&cli.hwaccel).is_none() {
+        log::error!("Invalid hardware device type '{}'.", cli.hwaccel);
+        return 1;
+    }
+
+    // clap guarantees these are present unless --list-devices was given.
+    let Some(input) = cli.input.clone() else {
+        log::error!("Input file path is required.");
+        return 1;
+    };
+    let output = cli.output.clone();
+    log::info!("Processing file: {}", input.display());
+
+    if cli.processor != Some(ProcessorArg::Libplacebo) && !check_device(cli.device) {
+        return 1;
+    }
+
+    let processor = VideoProcessor::new(proc_cfg, enc_cfg, Some(cli.hwaccel.clone()), cli.benchmark);
+    let control = processor.control();
+
+    // First Ctrl+C stops gracefully (the output stays playable), the second one exits.
+    let interrupted = Arc::new(AtomicBool::new(false));
+    {
+        let control = Arc::clone(&control);
+        let interrupted = Arc::clone(&interrupted);
+        let _ = ctrlc::set_handler(move || {
+            if interrupted.swap(true, Ordering::SeqCst) {
+                std::process::exit(130);
+            }
+            control.abort();
+        });
+    }
+
+    let worker = {
+        let input = input.clone();
+        let output = output.clone();
+        thread::spawn(move || processor.process(&input, output.as_deref()))
+    };
+    log::info!("Press [space] to pause/resume, [q] to abort.");
+
+    let mut watch = Stopwatch::start();
+    let mut keys = term::KeyReader::new();
+    let mut abort_announced = false;
+
+    while !worker.is_finished() {
+        match keys.poll() {
+            Some(b' ') | Some(b'\n') | Some(b'\r') => {
+                if control.state() == State::Paused {
+                    if control.resume() {
+                        watch.resume();
+                        print!("\r\x1b[KProcessing resumed.");
+                        logger::set_needs_newline(true);
+                    }
+                } else if control.pause() {
+                    watch.pause();
+                    print!("\r\x1b[KProcessing paused; press [space] to resume, [q] to abort.");
+                    logger::set_needs_newline(true);
+                }
+                let _ = std::io::stdout().flush();
+            }
+            Some(b'q') | Some(b'Q') => control.abort(),
+            _ => {}
+        }
+
+        if control.state() == State::Aborted && !abort_announced {
+            abort_announced = true;
+            log::warn!("Aborting gracefully; press Ctrl+C to terminate forcefully.");
+        }
+
+        if !cli.no_progress && control.state() == State::Running {
+            let (processed, total) = (control.processed_frames(), control.total_frames());
+            if processed > 0 || total > 0 {
+                print!("\r\x1b[K{}", progress_line(processed, total, watch.elapsed()));
+                let _ = std::io::stdout().flush();
+                logger::set_needs_newline(true);
+            }
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    drop(keys);
+    let elapsed = watch.elapsed();
+    logger::finish_line();
+
+    let result =
+        worker.join().unwrap_or_else(|_| Err(video2x_core::Error::Processor("The processing thread panicked".into())));
+
+    if let Err(e) = result {
+        log::error!("{e}");
+        log::error!("Video processing failed");
+        return 1;
+    }
+    if control.state() == State::Aborted {
+        log::warn!("Video processing aborted");
+        return 2;
+    }
+    log::info!("Video processed successfully");
+
+    if cli.log_level <= LogLevel::Info {
+        let processed = control.processed_frames();
+        let secs = elapsed.as_secs_f64();
+        println!("====== Video2X {} summary ======", if cli.benchmark { "Benchmark" } else { "Processing" });
+        println!("Video file processed: {}", input.display());
+        println!("Total frames processed: {processed}");
+        println!("Total time taken: {}", hms(elapsed.as_secs()));
+        println!("Average processing speed: {:.2} FPS", if secs > 0.0 { processed as f64 / secs } else { 0.0 });
+        if let (false, Some(out)) = (cli.benchmark, &output) {
+            println!("Output written to: {}", out.display());
+        }
+    }
+    0
+}
+
+fn main() -> ExitCode {
+    let code = run();
+    // Every processor is gone by now; release the GPU instance before exit.
+    processors::shutdown();
+    ExitCode::from(code)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn time_formatting() {
+        assert_eq!(hms(0), "00:00:00");
+        assert_eq!(hms(3661), "01:01:01");
+        assert_eq!(hms(360_000), "100:00:00");
+    }
+
+    #[test]
+    fn progress_text() {
+        assert_eq!(
+            progress_line(50, 200, Duration::from_secs(10)),
+            "frame=50/200 (25.00%); fps=5.00; elapsed=00:00:10; remaining=00:00:30"
+        );
+        // No total, and no time elapsed yet: nothing divides by zero.
+        assert_eq!(progress_line(0, 0, Duration::ZERO), "frame=0; fps=0.00; elapsed=00:00:00");
+        assert_eq!(progress_line(5, 10, Duration::ZERO), "frame=5/10 (50.00%); fps=0.00; elapsed=00:00:00");
+        // More frames than estimated never shows over 100% or a negative time.
+        assert_eq!(
+            progress_line(210, 200, Duration::from_secs(10)),
+            "frame=210/200 (100.00%); fps=21.00; elapsed=00:00:10; remaining=00:00:00"
+        );
+    }
+}

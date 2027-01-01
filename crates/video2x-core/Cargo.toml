@@ -1,0 +1,21 @@
+[package]
+name = "video2x-core"
+description = "Video2X processing library: decode, upscale / interpolate, encode"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+default = ["ncnn"]
+# Real-ESRGAN, Real-CUGAN and RIFE through ncnn + Vulkan (needs CMake, a C++17
+# compiler and glslangValidator at build time).
+ncnn = ["dep:video2x-ncnn-sys"]
+
+[dependencies]
+ffmpeg-sys-next.workspace = true
+libc.workspace = true
+log.workspace = true
+thiserror.workspace = true
+video2x-ncnn-sys = { path = "../video2x-ncnn-sys", optional = true }

@@ -1,0 +1,31 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/video2x-ncnn-sys",
+    "crates/video2x-core",
+    "crates/video2x-cli",
+]
+
+[workspace.package]
+version = "7.0.0-alpha.1"
+edition = "2021"
+rust-version = "1.82"
+license = "AGPL-3.0-or-later"
+repository = "https://github.com/jlobue10/video2x"
+
+[workspace.dependencies]
+ffmpeg-sys-next = { version = "8", default-features = false, features = [
+    "avcodec",
+    "avfilter",
+    "avformat",
+    "swscale",
+] }
+libc = "0.2"
+log = "0.4"
+thiserror = "2"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true

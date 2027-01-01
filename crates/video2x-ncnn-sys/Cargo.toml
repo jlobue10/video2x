@@ -1,0 +1,13 @@
+[package]
+name = "video2x-ncnn-sys"
+description = "Native ncnn/Vulkan inference helpers (Real-ESRGAN, Real-CUGAN, RIFE) for Video2X"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+links = "video2x_ncnn"
+build = "build.rs"
+
+[build-dependencies]
+cmake = "0.1"
