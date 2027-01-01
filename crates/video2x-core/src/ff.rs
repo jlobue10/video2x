@@ -78,6 +78,19 @@ pub fn pix_fmt_name(fmt: sys::AVPixelFormat) -> String {
     }
 }
 
+/// Bits per sample of a pixel format's first component (8 when unknown).
+pub fn pix_fmt_depth(fmt: sys::AVPixelFormat) -> i32 {
+    // SAFETY: the descriptor is a static table entry or NULL.
+    unsafe {
+        let desc = sys::av_pix_fmt_desc_get(fmt);
+        if desc.is_null() {
+            8
+        } else {
+            (*desc).comp[0].depth
+        }
+    }
+}
+
 /// An owned `AVFrame`.
 pub struct Frame {
     ptr: *mut sys::AVFrame,

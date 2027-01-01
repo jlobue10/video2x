@@ -155,7 +155,10 @@ fn run() -> u8 {
     let output = cli.output.clone();
     log::info!("Processing file: {}", input.display());
 
-    if cli.processor != Some(ProcessorArg::Libplacebo) && !check_device(cli.device) {
+    // Only the ncnn models pick their GPU by Vulkan device index.
+    let uses_vulkan_index =
+        matches!(cli.processor, Some(ProcessorArg::Realesrgan | ProcessorArg::Realcugan | ProcessorArg::Rife));
+    if uses_vulkan_index && !check_device(cli.device) {
         return 1;
     }
 
@@ -169,7 +172,9 @@ fn run() -> u8 {
         let interrupted = Arc::clone(&interrupted);
         let _ = ctrlc::set_handler(move || {
             if interrupted.swap(true, Ordering::SeqCst) {
-                std::process::exit(130);
+                // Second interrupt: leave now. A normal exit would run the GPU
+                // libraries' destructors under the still-running workers.
+                term::hard_exit(130);
             }
             control.abort();
         });
@@ -258,6 +263,7 @@ fn main() -> ExitCode {
     let code = run();
     // Every processor is gone by now; release the GPU instance before exit.
     processors::shutdown();
+    term::restore_console();
     ExitCode::from(code)
 }
 

@@ -9,7 +9,7 @@ use video2x_ncnn_sys as native;
 
 use super::{DeviceInfo, DeviceKind, ImageFilter, Interpolator, ProcessorInstance};
 use crate::config::{self, Processor, ProcessorConfig};
-use crate::convert::Image;
+use crate::convert::{Depth, Image};
 use crate::error::{Error, Result};
 use crate::resources::find_resource;
 
@@ -108,6 +108,9 @@ fn c_path(path: &Path) -> Result<CString> {
 }
 
 fn dims(image: &Image) -> Result<(c_int, c_int)> {
+    if image.depth() != Depth::Eight {
+        return Err(Error::Processor("Internal error: this model only accepts 8-bit images".into()));
+    }
     let (w, h) = (image.width(), image.height());
     if w == 0 || h == 0 || w > 32_768 || h > 32_768 {
         return Err(Error::Processor(format!("Unsupported image size {w}x{h}")));
@@ -279,7 +282,7 @@ pub fn create(cfg: &ProcessorConfig) -> Result<ProcessorInstance> {
             }
             Ok(ProcessorInstance::Interpolator(Box::new(Rife { handle })))
         }
-        Processor::Libplacebo { .. } => Err(Error::Config("libplacebo is not an ncnn processor".into())),
+        other => Err(Error::Config(format!("Internal error: {} is not an ncnn processor", other.name()))),
     }
 }
 

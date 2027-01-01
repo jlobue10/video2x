@@ -3,7 +3,9 @@
 use std::path::PathBuf;
 
 use clap::{ArgAction, Parser, ValueEnum};
-use video2x_core::config::{self, EncoderConfig, Processor, ProcessorConfig};
+use video2x_core::config::{
+    self, ColorFix, EncoderConfig, OnnxProvider, OnnxRuntimeConfig, Processor, ProcessorConfig,
+};
 use video2x_core::{Error, Result};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -12,6 +14,25 @@ pub enum ProcessorArg {
     Realesrgan,
     Realcugan,
     Rife,
+    /// Any single-image upscaling model in ONNX format
+    Onnx,
+    /// SeedVR2 diffusion video restoration (best on real-world footage; slow)
+    Seedvr2,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum OnnxProviderArg {
+    Auto,
+    Tensorrt,
+    Cuda,
+    Directml,
+    Cpu,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum ColorFixArg {
+    Wavelet,
+    None,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, ValueEnum)]
@@ -37,7 +58,13 @@ Examples:
       -c libx264rgb -e crf=17 -e preset=veryslow -e tune=film
 
   Frame-interpolate a video using RIFE to 4x the original frame rate:
-    video2x -i input.mp4 -o output.mp4 -m 4 -p rife --rife-model rife-v4.6";
+    video2x -i input.mp4 -o output.mp4 -m 4 -p rife --rife-model rife-v4.6
+
+  Restore and upscale real-world footage to 1080p with SeedVR2:
+    video2x -i input.mp4 -o output.mkv -p seedvr2 -w 1920 -h 1080
+
+  Upscale with any ONNX super-resolution model:
+    video2x -i input.mp4 -o output.mkv -p onnx --onnx-model model.onnx";
 
 /// Machine learning video upscaling and frame interpolation.
 #[derive(Debug, Parser)]
@@ -181,14 +208,14 @@ pub struct Cli {
     pub height: Option<u32>,
 
     /// Scaling factor
-    #[arg(short = 's', long, value_parser = clap::value_parser!(u32).range(2..), help_heading = "Upscaling options")]
+    #[arg(short = 's', long, value_parser = clap::value_parser!(u32).range(1..), help_heading = "Upscaling options")]
     pub scaling_factor: Option<u32>,
 
     /// Noise level
     #[arg(short = 'n', long, default_value_t = -1, allow_negative_numbers = true, value_parser = clap::value_parser!(i32).range(-1..), help_heading = "Upscaling options")]
     pub noise_level: i32,
 
-    /// Tile size for Real-ESRGAN / Real-CUGAN (0 = no tiling; default: chosen from free GPU memory)
+    /// Tile size in pixels for the AI upscalers (0 = no tiling; default: chosen per model)
     #[arg(long, help_heading = "Upscaling options")]
     pub tile_size: Option<u32>,
 
@@ -243,6 +270,41 @@ pub struct Cli {
     /// Number of CPU threads RIFE uses beside the GPU
     #[arg(long, default_value_t = 1, help_heading = "RIFE options")]
     pub rife_threads: u32,
+
+    // ---- ONNX Runtime ----
+    /// ONNX model file (or a name under models/onnx) for the onnx processor
+    #[arg(long, value_name = "FILE", help_heading = "ONNX options")]
+    pub onnx_model: Option<String>,
+
+    /// Where ONNX and SeedVR2 models run (auto picks CUDA, then DirectML, then the CPU)
+    #[arg(long, value_enum, default_value = "auto", help_heading = "ONNX options")]
+    pub onnx_provider: OnnxProviderArg,
+
+    /// Folder with the ONNX Runtime library (default: VIDEO2X_ONNXRUNTIME, then an 'onnxruntime'
+    /// folder next to the program)
+    #[arg(long, value_name = "DIR", help_heading = "ONNX options")]
+    pub onnxruntime: Option<PathBuf>,
+
+    // ---- SeedVR2 ----
+    /// Folder with the SeedVR2 ONNX graphs (or a name under models/)
+    #[arg(long, default_value = config::SEEDVR2_DEFAULT_MODEL, value_name = "DIR", help_heading = "SeedVR2 options")]
+    pub seedvr2_model: String,
+
+    /// Frames restored together (4n + 1); longer clips are steadier and need more GPU memory
+    #[arg(long, default_value_t = config::SEEDVR2_DEFAULT_CLIP, help_heading = "SeedVR2 options")]
+    pub seedvr2_clip: u32,
+
+    /// Frames shared and cross-faded between consecutive clips
+    #[arg(long, default_value_t = config::SEEDVR2_DEFAULT_OVERLAP, help_heading = "SeedVR2 options")]
+    pub seedvr2_overlap: u32,
+
+    /// Seed for the noise the model starts from (same seed = same result)
+    #[arg(long, default_value_t = 666, help_heading = "SeedVR2 options")]
+    pub seedvr2_seed: u64,
+
+    /// How output colours are matched to the source
+    #[arg(long, value_enum, default_value = "wavelet", help_heading = "SeedVR2 options")]
+    pub seedvr2_color_fix: ColorFixArg,
 }
 
 impl Cli {
@@ -289,6 +351,31 @@ impl Cli {
                 tta_temporal: false,
                 threads: self.rife_threads,
             },
+            ProcessorArg::Onnx => Processor::Onnx {
+                model: self
+                    .onnx_model
+                    .clone()
+                    .ok_or_else(|| Error::Config("An ONNX model file (--onnx-model) is required.".into()))?,
+                scale: self.scaling_factor,
+            },
+            ProcessorArg::Seedvr2 => {
+                if self.width.is_none() && self.scaling_factor.is_none() {
+                    return Err(Error::Config(
+                        "SeedVR2 needs an output size (-w and -h) or a scaling factor (-s).".into(),
+                    ));
+                }
+                Processor::SeedVr2 {
+                    model: self.seedvr2_model.clone(),
+                    scale: self.scaling_factor.unwrap_or(1),
+                    seed: self.seedvr2_seed,
+                    clip_frames: self.seedvr2_clip,
+                    clip_overlap: self.seedvr2_overlap,
+                    color_fix: match self.seedvr2_color_fix {
+                        ColorFixArg::Wavelet => ColorFix::Wavelet,
+                        ColorFixArg::None => ColorFix::None,
+                    },
+                }
+            }
         };
         let cfg = ProcessorConfig {
             processor,
@@ -296,6 +383,16 @@ impl Cli {
             height: self.height,
             device_index: self.device,
             tile_size: self.tile_size,
+            onnx: OnnxRuntimeConfig {
+                library: self.onnxruntime.clone(),
+                provider: match self.onnx_provider {
+                    OnnxProviderArg::Auto => OnnxProvider::Auto,
+                    OnnxProviderArg::Tensorrt => OnnxProvider::TensorRt,
+                    OnnxProviderArg::Cuda => OnnxProvider::Cuda,
+                    OnnxProviderArg::Directml => OnnxProvider::DirectMl,
+                    OnnxProviderArg::Cpu => OnnxProvider::Cpu,
+                },
+            },
         };
         cfg.validate()?;
         Ok(cfg)
@@ -407,7 +504,9 @@ mod tests {
 
     #[test]
     fn invalid_values_are_rejected() {
-        assert!(parse(&["-i", "a", "-o", "b", "-p", "realesrgan", "-s", "1"]).is_err());
+        assert!(parse(&["-i", "a", "-o", "b", "-p", "realesrgan", "-s", "0"]).is_err());
+        // A factor of 1 is only meaningful for restoration models.
+        assert!(parse(&["-i", "a", "-o", "b", "-p", "realesrgan", "-s", "1"]).unwrap().processor_config().is_err());
         assert!(parse(&["-i", "a", "-o", "b", "-p", "rife", "-m", "1"]).is_err());
         assert!(parse(&["-i", "a", "-o", "b", "-p", "nope"]).is_err());
         let cli = parse(&["-i", "a", "-o", "b", "-p", "realesrgan"]).unwrap();

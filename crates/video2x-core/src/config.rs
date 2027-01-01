@@ -34,6 +34,61 @@ pub const ANIME4K_SHADERS: &[&str] = &[
     "anime4k-v4.1-gan",
 ];
 
+/// Where ONNX models run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OnnxProvider {
+    /// The fastest provider the installed ONNX Runtime offers: CUDA, then
+    /// DirectML, then the CPU.
+    #[default]
+    Auto,
+    /// NVIDIA TensorRT (builds and caches an engine on first use).
+    TensorRt,
+    /// NVIDIA CUDA.
+    Cuda,
+    /// DirectML (any DirectX 12 GPU on Windows).
+    DirectMl,
+    Cpu,
+}
+
+impl OnnxProvider {
+    pub fn name(self) -> &'static str {
+        match self {
+            OnnxProvider::Auto => "auto",
+            OnnxProvider::TensorRt => "tensorrt",
+            OnnxProvider::Cuda => "cuda",
+            OnnxProvider::DirectMl => "directml",
+            OnnxProvider::Cpu => "cpu",
+        }
+    }
+}
+
+/// ONNX Runtime settings shared by the ONNX-based processors.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct OnnxRuntimeConfig {
+    /// The ONNX Runtime shared library, or the folder that holds it. `None`
+    /// looks in `VIDEO2X_ONNXRUNTIME` and the `onnxruntime` resource folder.
+    pub library: Option<PathBuf>,
+    pub provider: OnnxProvider,
+}
+
+/// How SeedVR2 output colours are matched to the source.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ColorFix {
+    /// Keep the model's detail and take the low frequencies (overall colour
+    /// and brightness) from the source.
+    #[default]
+    Wavelet,
+    /// Use the model's colours as they are.
+    None,
+}
+
+/// Default clip length for SeedVR2 (frames; must be 4n + 1).
+pub const SEEDVR2_DEFAULT_CLIP: u32 = 21;
+/// Default number of frames shared by consecutive SeedVR2 clips.
+pub const SEEDVR2_DEFAULT_OVERLAP: u32 = 4;
+/// Folder name of the default SeedVR2 model under `models/`.
+pub const SEEDVR2_DEFAULT_MODEL: &str = "seedvr2-3b-fp16";
+
 /// Which processor to run and its settings.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Processor {
@@ -66,6 +121,27 @@ pub enum Processor {
         tta_temporal: bool,
         threads: u32,
     },
+    /// A single-image upscaling / restoration model in ONNX format.
+    Onnx {
+        /// Path to the `.onnx` file, or a name looked up as `models/onnx/<name>.onnx`.
+        model: String,
+        /// The model's scale factor; `None` measures it.
+        scale: Option<u32>,
+    },
+    /// SeedVR2 one-step diffusion video restoration (ONNX graphs).
+    SeedVr2 {
+        /// Folder with the model's ONNX graphs, or a name under `models/`.
+        model: String,
+        /// Scale factor used when no output size is given.
+        scale: u32,
+        seed: u64,
+        /// Frames restored together (4n + 1). Longer clips are steadier over
+        /// time and need more memory.
+        clip_frames: u32,
+        /// Frames shared and cross-faded between consecutive clips.
+        clip_overlap: u32,
+        color_fix: ColorFix,
+    },
 }
 
 impl Processor {
@@ -75,6 +151,8 @@ impl Processor {
             Processor::RealEsrgan { .. } => "realesrgan",
             Processor::RealCugan { .. } => "realcugan",
             Processor::Rife { .. } => "rife",
+            Processor::Onnx { .. } => "onnx",
+            Processor::SeedVr2 { .. } => "seedvr2",
         }
     }
 
@@ -96,8 +174,10 @@ pub struct ProcessorConfig {
     pub height: Option<u32>,
     /// Vulkan device (GPU) index.
     pub device_index: u32,
-    /// Tile size override for Real-ESRGAN / Real-CUGAN; `None` picks one from free VRAM.
+    /// Tile size override; `None` picks one (from free VRAM where it can be read).
     pub tile_size: Option<u32>,
+    /// ONNX Runtime settings (ONNX and SeedVR2 processors).
+    pub onnx: OnnxRuntimeConfig,
 }
 
 impl ProcessorConfig {
@@ -175,6 +255,28 @@ impl ProcessorConfig {
                 }
                 if self.width.is_some() {
                     return bad("Output width and height are not supported for RIFE.".into());
+                }
+            }
+            Processor::Onnx { model, scale } => {
+                if model.is_empty() {
+                    return bad("An ONNX model file must be given.".into());
+                }
+                if scale.is_some_and(|s| !(1..=16).contains(&s)) {
+                    return bad("Scaling factor must be between 1 and 16 for ONNX models.".into());
+                }
+            }
+            Processor::SeedVr2 { model, scale, clip_frames, clip_overlap, .. } => {
+                if model.is_empty() {
+                    return bad("A SeedVR2 model folder must be given.".into());
+                }
+                if !(1..=8).contains(scale) {
+                    return bad("Scaling factor must be between 1 and 8 for SeedVR2.".into());
+                }
+                if *clip_frames < 5 || (*clip_frames - 1) % 4 != 0 {
+                    return bad("The SeedVR2 clip length must be 5, 9, 13, 17, 21, ... frames (4n + 1).".into());
+                }
+                if *clip_overlap * 2 > *clip_frames {
+                    return bad("The SeedVR2 clip overlap must be at most half the clip length.".into());
                 }
             }
         }
@@ -335,7 +437,14 @@ mod tests {
     use super::*;
 
     fn cfg(processor: Processor) -> ProcessorConfig {
-        ProcessorConfig { processor, width: None, height: None, device_index: 0, tile_size: None }
+        ProcessorConfig {
+            processor,
+            width: None,
+            height: None,
+            device_index: 0,
+            tile_size: None,
+            onnx: Default::default(),
+        }
     }
 
     #[test]

@@ -51,8 +51,13 @@ fn pix_fmt_flags(fmt: sys::AVPixelFormat) -> u64 {
     }
 }
 
-/// Pick the encoder pixel format closest to `target`.
-fn default_pix_fmt(codec: *const sys::AVCodec, target: sys::AVPixelFormat) -> Result<sys::AVPixelFormat> {
+/// Pick the encoder pixel format closest to `target`, optionally ignoring
+/// formats with more than `max_depth` bits per sample.
+fn default_pix_fmt(
+    codec: *const sys::AVCodec,
+    target: sys::AVPixelFormat,
+    max_depth: Option<i32>,
+) -> Result<sys::AVPixelFormat> {
     let none = sys::AVPixelFormat::AV_PIX_FMT_NONE;
     let mut list: *const c_void = ptr::null();
     // SAFETY: codec is a valid encoder; the out pointers are valid.
@@ -78,6 +83,10 @@ fn default_pix_fmt(codec: *const sys::AVCodec, target: sys::AVPixelFormat) -> Re
     // SAFETY: the list is terminated by AV_PIX_FMT_NONE.
     unsafe {
         while *p != none {
+            if max_depth.is_some_and(|m| ff::pix_fmt_depth(*p) > m) {
+                p = p.add(1);
+                continue;
+            }
             if target == none {
                 best = *p;
                 break;
@@ -93,7 +102,7 @@ fn default_pix_fmt(codec: *const sys::AVCodec, target: sys::AVPixelFormat) -> Re
     if best == none {
         return Err(Error::Config("No suitable pixel format found for the encoder".into()));
     }
-    if target != none && best != target {
+    if target != none && best != target && max_depth.is_none() {
         log::warn!(
             "The encoder does not support pixel format '{}'; using '{}'",
             ff::pix_fmt_name(target),
@@ -183,7 +192,17 @@ impl Encoder {
                     ff::pix_fmt_by_name(name).ok_or_else(|| Error::Config(format!("Invalid pixel format '{name}'.")))?
                 }
                 None => {
-                    let f = default_pix_fmt(codec, info.pix_fmt)?;
+                    // 10-bit H.264 (High 10) is not decodable by most hardware
+                    // players, so it is only written on request.
+                    let h264 = (*codec).id == sys::AVCodecID::AV_CODEC_ID_H264;
+                    let cap = (h264 && ff::pix_fmt_depth(info.pix_fmt) > 8).then_some(8);
+                    if cap.is_some() {
+                        log::info!(
+                            "The input has more than 8 bits per sample; H.264 output stays at 8 bits so it plays \
+                             everywhere (use an HEVC or AV1 encoder, or --pix-fmt, to keep the depth)"
+                        );
+                    }
+                    let f = default_pix_fmt(codec, info.pix_fmt, cap)?;
                     log::debug!("Auto-selected pixel format: {}", ff::pix_fmt_name(f));
                     f
                 }

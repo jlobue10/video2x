@@ -8,10 +8,14 @@ license.workspace = true
 repository.workspace = true
 
 [features]
-default = ["ncnn"]
+default = ["ncnn", "onnx"]
 # Real-ESRGAN, Real-CUGAN and RIFE through ncnn + Vulkan (needs CMake, a C++17
 # compiler and glslangValidator at build time).
 ncnn = ["dep:video2x-ncnn-sys"]
+# ONNX models (image upscalers, SeedVR2) through ONNX Runtime. The runtime is a
+# separate shared library loaded when such a model is used; nothing is linked
+# at build time.
+onnx = ["dep:ort", "dep:half"]
 
 [dependencies]
 ffmpeg-sys-next.workspace = true
@@ -19,3 +23,5 @@ libc.workspace = true
 log.workspace = true
 thiserror.workspace = true
 video2x-ncnn-sys = { path = "../video2x-ncnn-sys", optional = true }
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic", "api-22", "cuda", "tensorrt", "directml", "half"], optional = true }
+half = { version = "2", optional = true }

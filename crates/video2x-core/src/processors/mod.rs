@@ -8,13 +8,17 @@
 use std::sync::Arc;
 
 use crate::config::{Processor, ProcessorConfig};
-use crate::convert::Image;
+use crate::convert::{Depth, Image};
 use crate::decoder::StreamInfo;
 use crate::error::{Error, Result};
 
 pub mod libplacebo;
 #[cfg(feature = "ncnn")]
 pub mod ncnn;
+#[cfg(feature = "onnx")]
+pub mod onnx;
+#[cfg(feature = "onnx")]
+pub mod seedvr2;
 
 /// A spatial filter over BGR images (upscaling, restoration, denoising).
 pub trait ImageFilter {
@@ -28,6 +32,12 @@ pub trait ImageFilter {
 
     /// Integer scale factor applied to both dimensions.
     fn scale(&self) -> u32;
+
+    /// The deepest sample format the filter accepts. The pipeline only hands
+    /// over 16-bit images when this returns [`Depth::Sixteen`].
+    fn max_depth(&self) -> Depth {
+        Depth::Eight
+    }
 }
 
 /// Synthesizes frames between two consecutive frames.
@@ -42,6 +52,18 @@ pub enum ProcessorInstance {
     Interpolator(Box<dyn Interpolator>),
     /// Works on FFmpeg frames directly (GPU shader pipeline).
     Libplacebo(libplacebo::LibplaceboFilter),
+}
+
+impl ProcessorInstance {
+    /// The deepest BGR sample format this processor accepts.
+    pub fn max_depth(&self) -> Depth {
+        match self {
+            ProcessorInstance::Filter(f) => f.max_depth(),
+            ProcessorInstance::Interpolator(_) => Depth::Eight,
+            // Works on the decoder's frames directly, at their own depth.
+            ProcessorInstance::Libplacebo(_) => Depth::Sixteen,
+        }
+    }
 }
 
 /// A Vulkan device as seen by the inference backend.
@@ -96,20 +118,18 @@ pub fn shutdown() {
     ncnn::shutdown();
 }
 
-/// Output dimensions for a configuration and input size.
-pub fn output_dimensions(cfg: &ProcessorConfig, in_width: i32, in_height: i32) -> Result<(i32, i32)> {
-    let (w, h) = match (cfg.width, cfg.height) {
-        (Some(w), Some(h)) => (i64::from(w), i64::from(h)),
-        _ => {
-            let s = match &cfg.processor {
-                Processor::RealEsrgan { scale, .. } | Processor::RealCugan { scale, .. } => i64::from(*scale),
-                Processor::Rife { .. } => 1,
-                Processor::Libplacebo { .. } => {
-                    return Err(Error::Config("Output width and height must be set for libplacebo.".into()))
-                }
-            };
-            (i64::from(in_width) * s, i64::from(in_height) * s)
-        }
+/// Output dimensions for a configuration and input size. `scale` is the
+/// processor's own factor, used when no explicit size was requested.
+pub fn output_dimensions(
+    cfg: &ProcessorConfig,
+    in_width: i32,
+    in_height: i32,
+    scale: Option<u32>,
+) -> Result<(i32, i32)> {
+    let (w, h) = match (cfg.width, cfg.height, scale) {
+        (Some(w), Some(h), _) => (i64::from(w), i64::from(h)),
+        (_, _, Some(s)) => (i64::from(in_width) * i64::from(s), i64::from(in_height) * i64::from(s)),
+        _ => return Err(Error::Config(format!("Output width and height must be set for {}.", cfg.processor.name()))),
     };
     if w <= 0 || h <= 0 || w > 65_535 || h > 65_535 {
         return Err(Error::Config(format!("Invalid output dimensions {w}x{h}")));
@@ -117,23 +137,44 @@ pub fn output_dimensions(cfg: &ProcessorConfig, in_width: i32, in_height: i32) -
     Ok((w as i32, h as i32))
 }
 
-/// Build the processor for a configuration.
-pub fn create(cfg: &ProcessorConfig, info: &StreamInfo, out_width: i32, out_height: i32) -> Result<ProcessorInstance> {
+/// Build the processor for a configuration. Also returns the output size.
+pub fn create(cfg: &ProcessorConfig, info: &StreamInfo) -> Result<(ProcessorInstance, (i32, i32))> {
     cfg.validate()?;
     match &cfg.processor {
-        Processor::Libplacebo { shader } => Ok(ProcessorInstance::Libplacebo(libplacebo::LibplaceboFilter::new(
-            info,
-            out_width,
-            out_height,
-            cfg.device_index,
-            shader,
-        )?)),
+        Processor::Libplacebo { shader } => {
+            let (w, h) = output_dimensions(cfg, info.width, info.height, None)?;
+            let filter = libplacebo::LibplaceboFilter::new(info, w, h, cfg.device_index, shader)?;
+            Ok((ProcessorInstance::Libplacebo(filter), (w, h)))
+        }
         #[cfg(feature = "ncnn")]
-        Processor::RealEsrgan { .. } | Processor::RealCugan { .. } | Processor::Rife { .. } => ncnn::create(cfg),
-        #[cfg(not(feature = "ncnn"))]
+        Processor::RealEsrgan { .. } | Processor::RealCugan { .. } | Processor::Rife { .. } => {
+            let scale = match &cfg.processor {
+                Processor::RealEsrgan { scale, .. } | Processor::RealCugan { scale, .. } => *scale,
+                _ => 1,
+            };
+            let dims = output_dimensions(cfg, info.width, info.height, Some(scale))?;
+            Ok((ncnn::create(cfg)?, dims))
+        }
+        #[cfg(feature = "onnx")]
+        Processor::Onnx { .. } => {
+            let filter = onnx::create(cfg)?;
+            let dims = output_dimensions(cfg, info.width, info.height, Some(filter.scale()))?;
+            Ok((ProcessorInstance::Filter(Box::new(filter)), dims))
+        }
+        #[cfg(feature = "onnx")]
+        Processor::SeedVr2 { scale, .. } => {
+            let (w, h) = output_dimensions(cfg, info.width, info.height, Some(*scale))?;
+            let filter = seedvr2::SeedVr2::new(cfg, w as usize, h as usize)?;
+            Ok((ProcessorInstance::Filter(Box::new(filter)), (w, h)))
+        }
+        #[allow(unreachable_patterns)]
         other => Err(Error::Config(format!(
-            "The '{}' processor needs the 'ncnn' feature, which this build does not include.",
-            other.name()
+            "The '{}' processor is not included in this build (feature '{}' is disabled).",
+            other.name(),
+            match other {
+                Processor::Onnx { .. } | Processor::SeedVr2 { .. } => "onnx",
+                _ => "ncnn",
+            }
         ))),
     }
 }
@@ -155,15 +196,17 @@ mod tests {
             height: None,
             device_index: 0,
             tile_size: None,
+            onnx: Default::default(),
         };
-        assert_eq!(output_dimensions(&cfg, 1920, 1080).unwrap(), (3840, 2160));
+        assert_eq!(output_dimensions(&cfg, 1920, 1080, Some(2)).unwrap(), (3840, 2160));
         cfg.width = Some(2560);
         cfg.height = Some(1440);
-        assert_eq!(output_dimensions(&cfg, 1920, 1080).unwrap(), (2560, 1440));
+        assert_eq!(output_dimensions(&cfg, 1920, 1080, Some(2)).unwrap(), (2560, 1440));
+        assert_eq!(output_dimensions(&cfg, 1920, 1080, None).unwrap(), (2560, 1440));
         cfg.width = None;
         cfg.height = None;
-        assert!(output_dimensions(&cfg, 40_000, 1080).is_err());
-        cfg.processor = Processor::Libplacebo { shader: "anime4k-v4-a".into() };
-        assert!(output_dimensions(&cfg, 1920, 1080).is_err());
+        assert!(output_dimensions(&cfg, 40_000, 1080, Some(2)).is_err());
+        // Without a model scale an explicit size is required.
+        assert!(output_dimensions(&cfg, 1920, 1080, None).is_err());
     }
 }

@@ -1,0 +1,849 @@
+//! SeedVR2: one-step diffusion video restoration and super-resolution.
+//!
+//! Unlike the GAN upscalers, SeedVR2 re-synthesizes detail for real-world
+//! footage (faces, skin, foliage) from a whole clip of frames at once. It runs
+//! from ONNX graphs through ONNX Runtime:
+//!
+//! 1. the frames are resized to the output size (the model restores, it does
+//!    not enlarge),
+//! 2. a causal 3D VAE encodes the clip to latents, tile by tile,
+//! 3. the diffusion transformer removes the degradation in a single step,
+//! 4. the VAE decodes the latents back to frames, tile by tile,
+//! 5. the overall colour is pulled back to the source (wavelet colour fix).
+//!
+//! Long videos are processed as overlapping clips that are cross-faded.
+//!
+//! The model is SeedVR2-3B by ByteDance (Apache-2.0); the graph layout and the
+//! glue around it follow the ONNX export's reference `pipeline.py` (Apache-2.0).
+
+// The tensor loops below index several buffers with the same coordinates;
+// plain index loops read better there than iterator chains.
+#![allow(clippy::needless_range_loop)]
+
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use ort::memory::{AllocationDevice, AllocatorType, MemoryInfo, MemoryType};
+use ort::session::{RunOptions, Session};
+use ort::value::{DynValue, Tensor};
+
+use super::onnx::{self, ort_err, rgb_planes_to_image, round_up, window_to_rgb_planes, ActiveProvider, SessionTuning};
+use super::ImageFilter;
+use crate::config::{ColorFix, Processor, ProcessorConfig};
+use crate::convert::{Depth, Image, Resizer};
+use crate::error::{Error, Result};
+use crate::resources::find_resource;
+
+pub mod colorfix;
+pub mod rng;
+pub mod tiles;
+pub mod windows;
+
+/// The VAE's latent scaling factor.
+const VAE_SCALE: f32 = 0.9152;
+/// Latent channels.
+const LATENT: usize = 16;
+/// The VAE shrinks each side by this factor.
+const SPATIAL: usize = 8;
+/// Frame sides must be multiples of this (VAE factor x transformer patch).
+const SIDE_ALIGN: usize = 16;
+/// Default VAE tile size in pixels, and how much neighbouring tiles share.
+/// The VAE's memory grows with the tile area (about 6 GB at 256 px), and
+/// small tiles are also the fastest per pixel.
+const DEFAULT_TILE: usize = 256;
+const TILE_OVERLAP: usize = 64;
+/// The transformer runs on tiles of at most this many latent units per side
+/// (1024 px, close to the 720p frames it was trained on), sharing 16 (128 px).
+const DIT_TILE: usize = 128;
+const DIT_OVERLAP: usize = 16;
+
+const GRAPHS: [&str; 5] = ["vae_enc_first", "vae_enc_next", "dit", "vae_dec_first", "vae_dec_next"];
+
+/// Number of frames the model sees for `frames` real ones: 4n + 1, at least 5.
+pub fn padded_frame_count(frames: usize) -> usize {
+    let n = frames.max(5);
+    (n - 1).div_ceil(4) * 4 + 1
+}
+
+/// Latent frames for a padded frame count.
+fn latent_frames(padded: usize) -> usize {
+    (padded - 1) / 4 + 1
+}
+
+/// Find the folder holding the model's graphs.
+pub fn locate_model(model: &str) -> Result<PathBuf> {
+    let direct = Path::new(model);
+    if direct.join("dit.onnx").is_file() {
+        return Ok(direct.to_path_buf());
+    }
+    let rel = Path::new("models").join(model).join("dit.onnx");
+    find_resource(&rel).and_then(|p| p.parent().map(Path::to_path_buf)).ok_or_else(|| {
+        Error::Resource(format!(
+            "SeedVR2 model not found: '{model}' is not a folder with the ONNX graphs, and there is no {} either",
+            rel.display()
+        ))
+    })
+}
+
+struct Graph {
+    session: Session,
+    /// Number of `new_mem*` outputs (0 for the transformer).
+    memories: usize,
+}
+
+/// The five ONNX graphs and how to run them.
+struct Model {
+    enc_first: Graph,
+    enc_next: Graph,
+    dit: Graph,
+    dec_first: Graph,
+    dec_next: Graph,
+    device_memory: MemoryInfo<'static>,
+    cpu_memory: MemoryInfo<'static>,
+    run_options: RunOptions,
+}
+
+fn err(e: ort::Error) -> Error {
+    ort_err("SeedVR2 inference failed", e)
+}
+
+impl Model {
+    fn load(cfg: &ProcessorConfig, dir: &Path) -> Result<(Self, ActiveProvider)> {
+        let mut graphs = Vec::with_capacity(GRAPHS.len());
+        let mut provider = ActiveProvider::Cpu;
+        for name in GRAPHS {
+            let path = dir.join(format!("{name}.onnx"));
+            if !path.is_file() {
+                return Err(Error::Resource(format!("SeedVR2 graph not found: {}", path.display())));
+            }
+            log::debug!("Loading {}", path.display());
+            let tuning = SessionTuning { lean_memory: true, ..SessionTuning::default() };
+            let (session, active) = onnx::open_session(&cfg.onnx, cfg.device_index, &path, tuning)?;
+            provider = active;
+            let memories = session.outputs().iter().filter(|o| o.name().starts_with("new_mem")).count();
+            let expected_inputs = if name == "dit" { "vid" } else { "x" };
+            if !session.inputs().iter().any(|i| i.name() == expected_inputs) {
+                return Err(Error::Processor(format!(
+                    "Unsupported SeedVR2 graph {}: it has no '{expected_inputs}' input",
+                    path.display()
+                )));
+            }
+            graphs.push(Graph { session, memories });
+        }
+        let mut it = graphs.into_iter();
+        let mut next = || it.next().expect("five graphs");
+        let (enc_first, enc_next, dit, dec_first, dec_next) = (next(), next(), next(), next(), next());
+
+        let device_memory = provider.device_memory(cfg.device_index)?;
+        let cpu_memory =
+            MemoryInfo::new(AllocationDevice::CPU, 0, AllocatorType::Device, MemoryType::Default).map_err(err)?;
+        let mut run_options = RunOptions::new().map_err(err)?;
+        if matches!(provider, ActiveProvider::Cuda | ActiveProvider::TensorRt) {
+            // Give each graph's peak memory back after a run; the five graphs
+            // take turns on one GPU.
+            run_options
+                .set("memory.enable_memory_arena_shrinkage", format!("gpu:{}", cfg.device_index))
+                .map_err(err)?;
+        }
+        Ok((Model { enc_first, enc_next, dit, dec_first, dec_next, device_memory, cpu_memory, run_options }, provider))
+    }
+
+    /// Run one causal VAE slice. The causal convolutions' memories stay on the
+    /// device between slices. Returns the shape and data of `y`.
+    fn vae_slice(
+        &mut self,
+        decoder: bool,
+        first: bool,
+        x: Tensor<f32>,
+        memories: &mut Vec<DynValue>,
+    ) -> Result<(Vec<i64>, Vec<f32>)> {
+        let graph = match (decoder, first) {
+            (false, true) => &mut self.enc_first,
+            (false, false) => &mut self.enc_next,
+            (true, true) => &mut self.dec_first,
+            (true, false) => &mut self.dec_next,
+        };
+        let mut binding = graph.session.create_binding().map_err(err)?;
+        binding.bind_input("x", &x).map_err(err)?;
+        if !first {
+            for (i, memory) in memories.iter().enumerate() {
+                binding.bind_input(format!("mem{i}"), memory).map_err(err)?;
+            }
+        }
+        binding.bind_output_to_device("y", &self.cpu_memory).map_err(err)?;
+        for i in 0..graph.memories {
+            binding.bind_output_to_device(format!("new_mem{i}"), &self.device_memory).map_err(err)?;
+        }
+        let mut outputs = graph.session.run_binding_with_options(&binding, &self.run_options).map_err(err)?;
+        let y = outputs.remove("y").ok_or_else(|| Error::Processor("The SeedVR2 VAE returned no output".into()))?;
+        let mut new_memories = Vec::with_capacity(graph.memories);
+        for i in 0..graph.memories {
+            new_memories.push(
+                outputs
+                    .remove(format!("new_mem{i}"))
+                    .ok_or_else(|| Error::Processor("The SeedVR2 VAE returned too few memories".into()))?,
+            );
+        }
+        drop(outputs);
+        *memories = new_memories;
+        let (shape, data) = y.try_extract_tensor::<f32>().map_err(err)?;
+        Ok((shape.to_vec(), data.to_vec()))
+    }
+
+    /// Run the transformer: `vid` is `[t, h, w, 33]`; returns `[t, h, w, 16]`.
+    fn denoise(&mut self, vid: Vec<f32>, t: usize, h: usize, w: usize) -> Result<Vec<f32>> {
+        let mut inputs: Vec<(std::borrow::Cow<'_, str>, ort::session::SessionInputValue<'_>)> = Vec::new();
+        inputs.push(("vid".into(), Tensor::from_array(([t, h, w, 2 * LATENT + 1], vid)).map_err(err)?.into()));
+        for (m, shifted) in [false, true].into_iter().enumerate() {
+            let wi = windows::window_inputs(t, h / 2, w / 2, shifted);
+            let text = windows::WindowInputs::TEXT_LEN;
+            let rot = windows::WindowInputs::ROTARY_DIM;
+            inputs.push((
+                format!("idx{m}").into(),
+                Tensor::from_array(([wi.count, wi.size], wi.idx)).map_err(err)?.into(),
+            ));
+            inputs.push((
+                format!("mask{m}").into(),
+                Tensor::from_array(([wi.count, wi.size + text], wi.mask)).map_err(err)?.into(),
+            ));
+            inputs.push((format!("inv{m}").into(), Tensor::from_array(([wi.inv.len()], wi.inv)).map_err(err)?.into()));
+            inputs.push((
+                format!("cos{m}").into(),
+                Tensor::from_array(([wi.count, wi.size, rot], wi.cos)).map_err(err)?.into(),
+            ));
+            inputs.push((
+                format!("sin{m}").into(),
+                Tensor::from_array(([wi.count, wi.size, rot], wi.sin)).map_err(err)?.into(),
+            ));
+        }
+        let outputs = self.dit.session.run_with_options(inputs, &self.run_options).map_err(err)?;
+        let v =
+            outputs.get("v").ok_or_else(|| Error::Processor("The SeedVR2 transformer returned no output".into()))?;
+        let (shape, data) = v.try_extract_tensor::<f32>().map_err(err)?;
+        let expected = [t as i64, h as i64, w as i64, LATENT as i64];
+        if shape.to_vec() != expected {
+            return Err(Error::Processor(format!("Unexpected SeedVR2 transformer output shape {shape:?}")));
+        }
+        Ok(data.to_vec())
+    }
+}
+
+/// A frame as three planes (R, G, B) of floats in [0, 1].
+type Planes = Vec<f32>;
+
+/// Geometry of one clip.
+#[derive(Debug, Clone, Copy)]
+struct Geometry {
+    /// Output size.
+    out_w: usize,
+    out_h: usize,
+    /// Output size rounded up to the model's alignment.
+    pad_w: usize,
+    pad_h: usize,
+    /// VAE tile size and overlap in latent units.
+    tile: usize,
+    overlap: usize,
+}
+
+impl Geometry {
+    fn latent_w(&self) -> usize {
+        self.pad_w / SPATIAL
+    }
+
+    fn latent_h(&self) -> usize {
+        self.pad_h / SPATIAL
+    }
+}
+
+/// Splits the frame stream into overlapping clips and cross-fades the shared
+/// frames, independent of how a clip is restored.
+struct Clips {
+    clip: usize,
+    overlap: usize,
+    /// Source frames from stream index `base` on.
+    frames: VecDeque<Arc<Image>>,
+    base: usize,
+    /// Stream index where the next clip starts.
+    clip_start: usize,
+    /// Number of frames returned so far.
+    emitted: usize,
+    /// Restored frames `emitted..` that wait to be cross-faded with the next clip.
+    tail: Vec<Planes>,
+}
+
+impl Clips {
+    fn new(clip: usize, overlap: usize) -> Self {
+        Clips { clip, overlap, frames: VecDeque::new(), base: 0, clip_start: 0, emitted: 0, tail: Vec::new() }
+    }
+
+    /// Add a frame; returns the frames that became final.
+    fn push<F>(&mut self, image: Arc<Image>, restore: F) -> Result<Vec<Planes>>
+    where
+        F: FnMut(&[Arc<Image>]) -> Result<Vec<Planes>>,
+    {
+        self.frames.push_back(image);
+        let total = self.base + self.frames.len();
+        if total < self.clip_start + self.clip {
+            return Ok(Vec::new());
+        }
+        let start = self.clip_start;
+        let done = self.run_clip(start, false, restore)?;
+        // The next clip starts `overlap` frames before this one ends. Keep the
+        // sources from this clip's start on, in case the last clip has to
+        // reach back for a full length.
+        self.clip_start = start + self.clip - self.overlap;
+        while self.base < start {
+            self.frames.pop_front();
+            self.base += 1;
+        }
+        Ok(done)
+    }
+
+    /// The end of the stream: returns everything still owed.
+    fn flush<F>(&mut self, restore: F) -> Result<Vec<Planes>>
+    where
+        F: FnMut(&[Arc<Image>]) -> Result<Vec<Planes>>,
+    {
+        let total = self.base + self.frames.len();
+        let covered = self.emitted + self.tail.len();
+        let done = if total > covered {
+            // Frames no clip has covered yet: run a last clip that ends at the
+            // end of the video, reaching back for a full length where possible.
+            let start = total.saturating_sub(self.clip).max(self.base).min(self.emitted);
+            self.run_clip(start, true, restore)?
+        } else {
+            // Only the cross-fade tail is left; it is final as it is.
+            let tail = std::mem::take(&mut self.tail);
+            self.emitted += tail.len();
+            tail
+        };
+        self.frames.clear();
+        self.base = total;
+        Ok(done)
+    }
+
+    /// Restore the clip starting at stream index `start`, cross-fade it with
+    /// the waiting tail and return the frames that are final. `last` means no
+    /// further clip follows.
+    fn run_clip<F>(&mut self, start: usize, last: bool, mut restore: F) -> Result<Vec<Planes>>
+    where
+        F: FnMut(&[Arc<Image>]) -> Result<Vec<Planes>>,
+    {
+        let sources: Vec<Arc<Image>> = self.frames.iter().skip(start - self.base).cloned().collect();
+        let mut restored = restore(&sources)?;
+        if restored.len() != sources.len() {
+            return Err(Error::Processor(format!(
+                "Internal error: a clip of {} frames came back with {} frames",
+                sources.len(),
+                restored.len()
+            )));
+        }
+
+        // Frames before `emitted` were already returned by the previous clip.
+        let skip = self.emitted - start;
+        let fade = tiles::crossfade(self.tail.len());
+        for (i, (previous, share)) in self.tail.iter().zip(&fade).enumerate() {
+            let Some(current) = restored.get_mut(skip + i) else { break };
+            for (c, p) in current.iter_mut().zip(previous) {
+                *c = p * share + *c * (1.0 - share);
+            }
+        }
+        self.tail.clear();
+
+        let keep = if last { 0 } else { self.overlap.min(restored.len().saturating_sub(skip)) };
+        self.tail = restored.split_off(restored.len() - keep);
+        restored.drain(..skip);
+        self.emitted += restored.len();
+        Ok(restored)
+    }
+}
+
+/// The model plus everything needed to restore one clip.
+struct Engine {
+    model: Model,
+    geometry: Geometry,
+    seed: u64,
+    color_fix: ColorFix,
+    resizer: Resizer,
+    clips_done: usize,
+}
+
+pub struct SeedVr2 {
+    engine: Engine,
+    clips: Clips,
+    depth: Depth,
+}
+
+impl SeedVr2 {
+    pub fn new(cfg: &ProcessorConfig, out_w: usize, out_h: usize) -> Result<Self> {
+        let Processor::SeedVr2 { model, seed, clip_frames, clip_overlap, color_fix, .. } = &cfg.processor else {
+            return Err(Error::Config("Internal error: not a SeedVR2 configuration".into()));
+        };
+        if out_w < 64 || out_h < 64 {
+            return Err(Error::Config(format!("SeedVR2 needs an output of at least 64x64 (got {out_w}x{out_h}).")));
+        }
+        let dir = locate_model(model)?;
+        let (model, provider) = Model::load(cfg, &dir)?;
+
+        let tile_px = match cfg.tile_size {
+            Some(0) => 0,
+            Some(t) => round_up((t as usize).max(128), SIDE_ALIGN),
+            None => DEFAULT_TILE,
+        };
+        let geometry = Geometry {
+            out_w,
+            out_h,
+            pad_w: round_up(out_w, SIDE_ALIGN),
+            pad_h: round_up(out_h, SIDE_ALIGN),
+            tile: tile_px / SPATIAL,
+            overlap: TILE_OVERLAP / SPATIAL,
+        };
+        log::info!(
+            "SeedVR2: {} on {}, clips of {} frames ({} shared), {}",
+            dir.file_name().unwrap_or_default().to_string_lossy(),
+            provider.label(),
+            clip_frames,
+            clip_overlap,
+            if tile_px == 0 { "no tiling".to_owned() } else { format!("{tile_px} px tiles") }
+        );
+        if provider == ActiveProvider::Cpu {
+            log::warn!("SeedVR2 is running on the CPU; expect minutes per frame");
+        }
+        Ok(SeedVr2 {
+            engine: Engine {
+                model,
+                geometry,
+                seed: *seed,
+                color_fix: *color_fix,
+                resizer: Resizer::new(),
+                clips_done: 0,
+            },
+            clips: Clips::new(*clip_frames as usize, *clip_overlap as usize),
+            depth: Depth::Eight,
+        })
+    }
+
+    fn to_images(&self, frames: Vec<Planes>) -> Vec<Image> {
+        let g = self.engine.geometry;
+        frames
+            .iter()
+            .map(|planes| {
+                let mut image = Image::with_depth(g.out_w as u32, g.out_h as u32, self.depth);
+                rgb_planes_to_image(planes, g.out_w, g.out_h, 0, 0, g.out_w, g.out_h, &mut image, 0, 0);
+                image
+            })
+            .collect()
+    }
+}
+
+impl Engine {
+    /// Resize a source frame to the output size and pad it to the model's
+    /// alignment by repeating the edges.
+    fn prepare(&mut self, image: &Image) -> Result<Planes> {
+        let g = self.geometry;
+        let resized;
+        let src = if image.width() as usize == g.out_w && image.height() as usize == g.out_h {
+            image
+        } else {
+            resized = self.resizer.resize(image, g.out_w as u32, g.out_h as u32)?;
+            &resized
+        };
+        Ok(window_to_rgb_planes(src, 0, 0, g.pad_w, g.pad_h))
+    }
+
+    /// Encode the clip to latents `[t, h, w, 16]` (already scaled).
+    fn encode(&mut self, input: &[Planes], frames: usize, eps: &[f32]) -> Result<Vec<f32>> {
+        let g = self.geometry;
+        let (lw, lh, lt) = (g.latent_w(), g.latent_h(), latent_frames(frames));
+        let xs = tiles::balanced_spans(lw, g.tile, g.overlap, 2);
+        let ys = tiles::balanced_spans(lh, g.tile, g.overlap, 2);
+        let (wx, wy) = (tiles::weights(&xs), tiles::weights(&ys));
+        let mut sum = vec![0f32; lt * lh * lw * LATENT];
+        let mut weight = vec![0f32; lh * lw];
+        let plane = g.pad_w * g.pad_h;
+
+        for (yi, ty) in ys.iter().enumerate() {
+            for (xi, tx) in xs.iter().enumerate() {
+                let (tw, th) = (tx.len() * SPATIAL, ty.len() * SPATIAL);
+                let (px0, py0) = (tx.start * SPATIAL, ty.start * SPATIAL);
+                let mut memories = Vec::new();
+                let mut lat_t = 0usize;
+                let mut start = 0usize;
+                while start < frames {
+                    let n = if start == 0 { 5 } else { 4 };
+                    // [1, 3, n, th, tw] in [-1, 1]; frames past the end repeat the last one.
+                    let mut x = vec![0f32; 3 * n * th * tw];
+                    for f in 0..n {
+                        let src = &input[(start + f).min(input.len() - 1)];
+                        for c in 0..3 {
+                            for y in 0..th {
+                                let s = c * plane + (py0 + y) * g.pad_w + px0;
+                                let d = ((c * n + f) * th + y) * tw;
+                                for (dst, v) in x[d..d + tw].iter_mut().zip(&src[s..s + tw]) {
+                                    *dst = v * 2.0 - 1.0;
+                                }
+                            }
+                        }
+                    }
+                    let tensor = Tensor::from_array(([1, 3, n, th, tw], x)).map_err(err)?;
+                    let (shape, moments) = self.model.vae_slice(false, start == 0, tensor, &mut memories)?;
+                    let nt = shape.get(2).copied().unwrap_or(0) as usize;
+                    if shape.len() != 5
+                        || shape[1] != 2 * LATENT as i64
+                        || shape[3] != ty.len() as i64
+                        || shape[4] != tx.len() as i64
+                        || nt == 0
+                        || lat_t + nt > lt
+                    {
+                        return Err(Error::Processor(format!("Unexpected SeedVR2 encoder output shape {shape:?}")));
+                    }
+                    let tile_plane = ty.len() * tx.len();
+                    for t in 0..nt {
+                        for y in 0..ty.len() {
+                            for x in 0..tx.len() {
+                                let w = wy[yi][y] * wx[xi][x];
+                                let (gy, gx) = (ty.start + y, tx.start + x);
+                                let out = (((lat_t + t) * lh + gy) * lw + gx) * LATENT;
+                                for c in 0..LATENT {
+                                    let mean = moments[(c * nt + t) * tile_plane + y * tx.len() + x];
+                                    let logvar = moments[((LATENT + c) * nt + t) * tile_plane + y * tx.len() + x]
+                                        .clamp(-30.0, 20.0);
+                                    let sample = mean + (0.5 * logvar).exp() * eps[out + c];
+                                    sum[out + c] += w * sample * VAE_SCALE;
+                                }
+                            }
+                        }
+                    }
+                    lat_t += nt;
+                    start += n;
+                }
+                if lat_t != lt {
+                    return Err(Error::Processor(format!(
+                        "The SeedVR2 encoder returned {lat_t} latent frames, expected {lt}"
+                    )));
+                }
+                for y in 0..ty.len() {
+                    for x in 0..tx.len() {
+                        weight[(ty.start + y) * lw + tx.start + x] += wy[yi][y] * wx[xi][x];
+                    }
+                }
+            }
+        }
+        for (i, v) in sum.iter_mut().enumerate() {
+            *v /= weight[(i / LATENT) % (lh * lw)];
+        }
+        Ok(sum)
+    }
+
+    /// Run the transformer over the latents `[t, h, w, 16]`, in overlapping
+    /// spatial tiles when the frame is large, and return the clean latents.
+    fn denoise(&mut self, noise: &[f32], latent: &[f32], lt: usize) -> Result<Vec<f32>> {
+        let g = self.geometry;
+        let (lw, lh) = (g.latent_w(), g.latent_h());
+        let xs = tiles::balanced_spans(lw, DIT_TILE, DIT_OVERLAP, 2);
+        let ys = tiles::balanced_spans(lh, DIT_TILE, DIT_OVERLAP, 2);
+        let (wx, wy) = (tiles::weights(&xs), tiles::weights(&ys));
+        let channels = 2 * LATENT + 1;
+        let mut sum = vec![0f32; lt * lh * lw * LATENT];
+        let mut weight = vec![0f32; lh * lw];
+
+        for (yi, ty) in ys.iter().enumerate() {
+            for (xi, tx) in xs.iter().enumerate() {
+                let (tw, th) = (tx.len(), ty.len());
+                // [t, th, tw, 33]: noise | degraded latent | 1.
+                let mut vid = vec![1f32; lt * th * tw * channels];
+                for t in 0..lt {
+                    for y in 0..th {
+                        for x in 0..tw {
+                            let src = ((t * lh + ty.start + y) * lw + tx.start + x) * LATENT;
+                            let dst = ((t * th + y) * tw + x) * channels;
+                            vid[dst..dst + LATENT].copy_from_slice(&noise[src..src + LATENT]);
+                            vid[dst + LATENT..dst + 2 * LATENT].copy_from_slice(&latent[src..src + LATENT]);
+                        }
+                    }
+                }
+                let velocity = self.model.denoise(vid, lt, th, tw)?;
+                for t in 0..lt {
+                    for y in 0..th {
+                        for x in 0..tw {
+                            let w = wy[yi][y] * wx[xi][x];
+                            let dst = ((t * lh + ty.start + y) * lw + tx.start + x) * LATENT;
+                            let src = ((t * th + y) * tw + x) * LATENT;
+                            for c in 0..LATENT {
+                                // One Euler step from pure noise to the clean latent.
+                                sum[dst + c] += w * (noise[dst + c] - velocity[src + c]);
+                            }
+                        }
+                    }
+                }
+                for y in 0..th {
+                    for x in 0..tw {
+                        weight[(ty.start + y) * lw + tx.start + x] += wy[yi][y] * wx[xi][x];
+                    }
+                }
+            }
+        }
+        for (i, v) in sum.iter_mut().enumerate() {
+            *v /= weight[(i / LATENT) % (lh * lw)];
+        }
+        Ok(sum)
+    }
+
+    /// Decode latents `[t, h, w, 16]` to the first `wanted` frames at the
+    /// padded size.
+    fn decode(&mut self, latent: &[f32], lt: usize, wanted: usize) -> Result<Vec<Planes>> {
+        let g = self.geometry;
+        let (lw, lh) = (g.latent_w(), g.latent_h());
+        let xs = tiles::balanced_spans(lw, g.tile, g.overlap, 2);
+        let ys = tiles::balanced_spans(lh, g.tile, g.overlap, 2);
+        // Pixel-resolution blend weights: each latent weight covers 8 pixels,
+        // interpolated so the ramp stays smooth.
+        let expand = |spans: &[tiles::Span]| -> Vec<Vec<f32>> {
+            let px: Vec<tiles::Span> =
+                spans.iter().map(|s| tiles::Span { start: s.start * SPATIAL, end: s.end * SPATIAL }).collect();
+            tiles::weights(&px)
+        };
+        let (wx, wy) = (expand(&xs), expand(&ys));
+        let plane = g.pad_w * g.pad_h;
+        let mut out: Vec<Planes> = (0..wanted).map(|_| vec![0f32; 3 * plane]).collect();
+        let mut weight = vec![0f32; plane];
+
+        for (yi, ty) in ys.iter().enumerate() {
+            for (xi, tx) in xs.iter().enumerate() {
+                let (tw, th) = (tx.len(), ty.len());
+                let (pw, ph) = (tw * SPATIAL, th * SPATIAL);
+                let (px0, py0) = (tx.start * SPATIAL, ty.start * SPATIAL);
+                let mut memories = Vec::new();
+                let mut frame = 0usize;
+                let mut start = 0usize;
+                while start < lt && frame < wanted {
+                    let n = if start == 0 { 2 } else { 1 };
+                    // [1, 16, n, th, tw], unscaled.
+                    let mut z = vec![0f32; LATENT * n * th * tw];
+                    for t in 0..n {
+                        for y in 0..th {
+                            for x in 0..tw {
+                                let src = (((start + t) * lh + ty.start + y) * lw + tx.start + x) * LATENT;
+                                for c in 0..LATENT {
+                                    z[((c * n + t) * th + y) * tw + x] = latent[src + c] / VAE_SCALE;
+                                }
+                            }
+                        }
+                    }
+                    let tensor = Tensor::from_array(([1, LATENT, n, th, tw], z)).map_err(err)?;
+                    let (shape, pixels) = self.model.vae_slice(true, start == 0, tensor, &mut memories)?;
+                    let nf = shape.get(2).copied().unwrap_or(0) as usize;
+                    if shape.len() != 5 || shape[1] != 3 || shape[3] != ph as i64 || shape[4] != pw as i64 || nf == 0 {
+                        return Err(Error::Processor(format!("Unexpected SeedVR2 decoder output shape {shape:?}")));
+                    }
+                    for f in 0..nf {
+                        let Some(dst) = out.get_mut(frame + f) else { break };
+                        for c in 0..3 {
+                            for y in 0..ph {
+                                let wyv = wy[yi][y];
+                                let s = ((c * nf + f) * ph + y) * pw;
+                                let d = c * plane + (py0 + y) * g.pad_w + px0;
+                                for x in 0..pw {
+                                    // [-1, 1] -> [0, 1]
+                                    dst[d + x] += wyv * wx[xi][x] * (pixels[s + x] * 0.5 + 0.5);
+                                }
+                            }
+                        }
+                    }
+                    frame += nf;
+                    start += n;
+                }
+                for y in 0..ph {
+                    for x in 0..pw {
+                        weight[(py0 + y) * g.pad_w + px0 + x] += wy[yi][y] * wx[xi][x];
+                    }
+                }
+            }
+        }
+        for frame in &mut out {
+            for (i, v) in frame.iter_mut().enumerate() {
+                *v /= weight[i % plane];
+            }
+        }
+        Ok(out)
+    }
+
+    /// Restore one clip. Returns one frame (planes at the output size) per
+    /// source frame.
+    fn restore(&mut self, sources: &[Arc<Image>]) -> Result<Vec<Planes>> {
+        let started = std::time::Instant::now();
+        let g = self.geometry;
+        let count = sources.len();
+        let frames = padded_frame_count(count);
+        let (lt, lh, lw) = (latent_frames(frames), g.latent_h(), g.latent_w());
+
+        let mut input = Vec::with_capacity(count);
+        for image in sources {
+            input.push(self.prepare(image)?);
+        }
+
+        // The same noise for every clip keeps the look steady across clips.
+        let mut noise_source = rng::Gaussian::new(self.seed);
+        let eps = noise_source.vec(lt * lh * lw * LATENT);
+        let noise = noise_source.vec(lt * lh * lw * LATENT);
+
+        let latent = self.encode(&input, frames, &eps)?;
+        let encoded = started.elapsed();
+
+        let clean = self.denoise(&noise, &latent, lt)?;
+        drop(latent);
+        let denoised = started.elapsed();
+
+        let decoded = self.decode(&clean, lt, count)?;
+
+        // Crop the padding, fix the colours, clamp.
+        let (plane, out_plane) = (g.pad_w * g.pad_h, g.out_w * g.out_h);
+        let crop = |src: &[f32]| -> Planes {
+            let mut dst = vec![0f32; 3 * out_plane];
+            for c in 0..3 {
+                for y in 0..g.out_h {
+                    let s = c * plane + y * g.pad_w;
+                    dst[c * out_plane + y * g.out_w..c * out_plane + (y + 1) * g.out_w]
+                        .copy_from_slice(&src[s..s + g.out_w]);
+                }
+            }
+            dst
+        };
+        let mut result = Vec::with_capacity(count);
+        for (restored, source) in decoded.iter().zip(&input) {
+            let mut frame = crop(restored);
+            if self.color_fix == ColorFix::Wavelet {
+                colorfix::wavelet_fix(&mut frame, &crop(source), g.out_w, g.out_h, 3);
+            }
+            for v in &mut frame {
+                *v = v.clamp(0.0, 1.0);
+            }
+            result.push(frame);
+        }
+        self.clips_done += 1;
+        log::debug!(
+            "SeedVR2 clip {}: {count} frames in {:.1} s (encode {:.1} s, transformer {:.1} s, decode + colour {:.1} s)",
+            self.clips_done,
+            started.elapsed().as_secs_f32(),
+            encoded.as_secs_f32(),
+            (denoised - encoded).as_secs_f32(),
+            (started.elapsed() - denoised).as_secs_f32()
+        );
+        Ok(result)
+    }
+}
+
+impl ImageFilter for SeedVr2 {
+    fn push(&mut self, image: Arc<Image>) -> Result<Vec<Image>> {
+        self.depth = image.depth();
+        let engine = &mut self.engine;
+        let done = self.clips.push(image, |sources| engine.restore(sources))?;
+        Ok(self.to_images(done))
+    }
+
+    fn flush(&mut self) -> Result<Vec<Image>> {
+        let engine = &mut self.engine;
+        let done = self.clips.flush(|sources| engine.restore(sources))?;
+        Ok(self.to_images(done))
+    }
+
+    fn scale(&self) -> u32 {
+        1
+    }
+
+    fn max_depth(&self) -> Depth {
+        Depth::Sixteen
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frame_counts_follow_the_vae() {
+        assert_eq!(padded_frame_count(1), 5);
+        assert_eq!(padded_frame_count(5), 5);
+        assert_eq!(padded_frame_count(6), 9);
+        assert_eq!(padded_frame_count(21), 21);
+        assert_eq!(padded_frame_count(22), 25);
+        assert_eq!(latent_frames(5), 2);
+        assert_eq!(latent_frames(21), 6);
+    }
+
+    /// A stand-in for the model: every restored frame holds its source frame's
+    /// index and the number of the clip it was restored in. Returns, per output
+    /// frame, that index and the (possibly blended) clip number, plus the
+    /// length of every clip that was run.
+    fn run(total: usize, clip: usize, overlap: usize) -> (Vec<(f32, f32)>, Vec<usize>) {
+        let mut clips = Clips::new(clip, overlap);
+        let mut clip_no = 0usize;
+        let mut lengths = Vec::new();
+        let mut out = Vec::new();
+        let mut restore = |sources: &[Arc<Image>]| -> Result<Vec<Planes>> {
+            clip_no += 1;
+            lengths.push(sources.len());
+            Ok(sources.iter().map(|s| vec![f32::from(s.pixels()[0]), clip_no as f32]).collect())
+        };
+        for i in 0..total {
+            let mut image = Image::new(1, 1);
+            image.pixels_mut()[0] = i as u8;
+            out.extend(clips.push(Arc::new(image), &mut restore).unwrap());
+        }
+        out.extend(clips.flush(&mut restore).unwrap());
+        (out.into_iter().map(|p| (p[0], p[1])).collect(), lengths)
+    }
+
+    #[test]
+    fn every_frame_comes_back_once_and_in_order() {
+        for &(total, clip, overlap) in
+            &[(1, 9, 2), (8, 9, 2), (9, 9, 2), (10, 9, 2), (16, 9, 2), (17, 9, 2), (40, 9, 2), (50, 21, 4), (21, 21, 4)]
+        {
+            let (out, lengths) = run(total, clip, overlap);
+            assert_eq!(out.len(), total, "total={total} clip={clip}");
+            for (i, (index, _)) in out.iter().enumerate() {
+                assert!((index - i as f32).abs() < 1e-3, "total={total} clip={clip}: frame {i} is {index}");
+            }
+            // Only a video shorter than one clip is restored as a short clip.
+            if total >= clip {
+                assert!(lengths.iter().all(|&l| l == clip), "total={total}: {lengths:?}");
+            } else {
+                assert_eq!(lengths, vec![total]);
+            }
+        }
+    }
+
+    #[test]
+    fn shared_frames_fade_from_one_clip_to_the_next() {
+        // Clips of 9 sharing 2: clip 1 = frames 0..9, clip 2 = frames 7..16.
+        let (out, lengths) = run(16, 9, 2);
+        assert_eq!(lengths, vec![9, 9]);
+        assert_eq!(out[6].1, 1.0);
+        // Frame 7 is two thirds clip 1, frame 8 two thirds clip 2.
+        assert!((out[7].1 - (1.0 + 1.0 / 3.0)).abs() < 1e-4, "{}", out[7].1);
+        assert!((out[8].1 - (1.0 + 2.0 / 3.0)).abs() < 1e-4, "{}", out[8].1);
+        assert_eq!(out[9].1, 2.0);
+    }
+
+    #[test]
+    fn last_clip_reaches_back_for_a_full_length() {
+        // 12 frames, clips of 9 sharing 2: the second clip covers frames 3..12
+        // instead of being a short clip of 5.
+        let (out, lengths) = run(12, 9, 2);
+        assert_eq!(lengths, vec![9, 9]);
+        assert_eq!(out[6].1, 1.0);
+        assert!(out[7].1 > 1.0 && out[7].1 < 2.0);
+        assert_eq!(out[11].1, 2.0);
+        // Without shared frames the clips simply follow each other.
+        let (out, lengths) = run(12, 9, 0);
+        assert_eq!(lengths, vec![9, 9]);
+        assert_eq!((out[8].1, out[9].1), (1.0, 2.0));
+    }
+
+    #[test]
+    fn missing_model_is_reported() {
+        let e = locate_model("no-such-seedvr2-model").unwrap_err().to_string();
+        assert!(e.contains("not found"), "{e}");
+    }
+}

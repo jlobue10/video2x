@@ -13,7 +13,7 @@ use std::thread;
 use std::time::Duration;
 
 use crate::config::{EncoderConfig, Processor, ProcessorConfig};
-use crate::convert::{image_diff_percent, ColorInfo, FrameConverter, FromBgr, Image, ToBgr};
+use crate::convert::{image_diff_percent, ColorInfo, Depth, FrameConverter, FromBgr, Image, ToBgr};
 use crate::decoder::{Decoder, Received, StreamInfo};
 use crate::encoder::Encoder;
 use crate::error::{Error, Result};
@@ -276,11 +276,11 @@ impl VideoProcessor {
         let decoder = Decoder::open(input, hw.as_ref().map(|(k, d)| (*k, d)))?;
         let info = *decoder.info();
         let mul = self.proc_cfg.processor.frame_multiplier();
-        let (out_w, out_h) = processors::output_dimensions(&self.proc_cfg, info.width, info.height)?;
         let plan = TimePlan::new(info.time_base, info.frame_rate, mul, self.enc_cfg.recalculate_pts)?;
         if plan.is_cfr() && !self.enc_cfg.recalculate_pts {
             log::warn!("The input time base is unusable; writing constant frame rate timestamps");
         }
+        let (mut processor, (out_w, out_h)) = processors::create(&self.proc_cfg, &info)?;
         log::info!(
             "Input: {}x{} {} at {:.3} fps; output: {}x{}",
             info.width,
@@ -290,8 +290,6 @@ impl VideoProcessor {
             out_w,
             out_h
         );
-
-        let mut processor = processors::create(&self.proc_cfg, &info, out_w, out_h)?;
 
         let encoder = match output {
             Some(path) => Some(Encoder::open(
@@ -314,14 +312,31 @@ impl VideoProcessor {
             log::warn!("Unable to determine the total number of frames");
         }
 
-        // Stage 1: demux + decode (+ BGR conversion for the image processors).
+        // Sources (or requested outputs) with more than 8 bits per sample go
+        // through the model as 16-bit images when the processor can take them.
+        let src_bits = ff::pix_fmt_depth(info.pix_fmt);
+        let out_bits = encoder.as_ref().map_or(src_bits, |e| ff::pix_fmt_depth(e.pix_fmt()));
         let want_images = !matches!(processor, ProcessorInstance::Libplacebo(_));
+        let depth = if processor.max_depth() == Depth::Sixteen && src_bits.max(out_bits) > 8 {
+            Depth::Sixteen
+        } else {
+            Depth::Eight
+        };
+        if want_images && depth == Depth::Eight && src_bits > 8 {
+            log::warn!(
+                "The input has {src_bits} bits per sample, but the {} processor works on 8-bit images; \
+                 the extra precision is lost",
+                self.proc_cfg.processor.name()
+            );
+        }
+
+        // Stage 1: demux + decode (+ BGR conversion for the image processors).
         let copy_packets = encoder.is_some() && (self.enc_cfg.copy_audio_streams || self.enc_cfg.copy_subtitle_streams);
         let (dec_tx, dec_rx) = sync_channel::<Decoded>(QUEUE_DEPTH);
         let dec_control = Arc::clone(&self.control);
         let dec_thread = thread::Builder::new()
             .name("v2x-decode".into())
-            .spawn(move || decode_loop(decoder, dec_tx, &dec_control, want_images, copy_packets))?;
+            .spawn(move || decode_loop(decoder, dec_tx, &dec_control, want_images.then_some(depth), copy_packets))?;
 
         // Stage 3: conversion to the encoder's format + encode + mux.
         let (enc_tx, enc_thread) = match encoder {
@@ -439,9 +454,12 @@ impl VideoProcessor {
         // Stop the decoder promptly if we left the loop early.
         drop(rx);
 
-        // Flush what the processor still holds (also after an abort, so the
-        // output ends cleanly).
+        // Flush what the processor still holds. After an abort the frame
+        // filters are left alone: a clip-based model would spend a long time
+        // on frames nobody is waiting for.
+        let aborted = self.control.state() == State::Aborted;
         match processor {
+            ProcessorInstance::Filter(_) if aborted => {}
             ProcessorInstance::Filter(filter) => {
                 for out in filter.flush()? {
                     let in_pts = pending_pts.pop_front().unwrap_or(0);
@@ -468,7 +486,7 @@ fn forward_frames(
     frame: &mut Frame,
     to_bgr: &mut ToBgr,
     tx: &SyncSender<Decoded>,
-    want_images: bool,
+    image_depth: Option<Depth>,
     color: &ColorInfo,
 ) -> Result<bool> {
     loop {
@@ -476,10 +494,9 @@ fn forward_frames(
             Received::Again | Received::Eof => return Ok(true),
             Received::Frame => {
                 let pts = frame.pts();
-                let item = if want_images {
-                    Decoded::Image { image: to_bgr.convert(frame, color)?, pts }
-                } else {
-                    Decoded::Frame(std::mem::replace(frame, Frame::new()?))
+                let item = match image_depth {
+                    Some(depth) => Decoded::Image { image: to_bgr.convert(frame, color, depth)?, pts },
+                    None => Decoded::Frame(std::mem::replace(frame, Frame::new()?)),
                 };
                 if tx.send(item).is_err() {
                     return Ok(false);
@@ -493,7 +510,7 @@ fn decode_loop(
     mut dec: Decoder,
     tx: SyncSender<Decoded>,
     control: &Control,
-    want_images: bool,
+    image_depth: Option<Depth>,
     copy_packets: bool,
 ) -> Result<()> {
     let info = *dec.info();
@@ -510,7 +527,7 @@ fn decode_loop(
         }
         if packet.stream_index() == info.stream_index {
             dec.send_packet(Some(&packet))?;
-            if !forward_frames(&mut dec, &mut frame, &mut to_bgr, &tx, want_images, &info.color)? {
+            if !forward_frames(&mut dec, &mut frame, &mut to_bgr, &tx, image_depth, &info.color)? {
                 return Ok(());
             }
         } else if copy_packets {
@@ -523,7 +540,7 @@ fn decode_loop(
 
     // End of input: drain the frames the decoder still buffers.
     dec.send_packet(None)?;
-    forward_frames(&mut dec, &mut frame, &mut to_bgr, &tx, want_images, &info.color)?;
+    forward_frames(&mut dec, &mut frame, &mut to_bgr, &tx, image_depth, &info.color)?;
     Ok(())
 }
 
