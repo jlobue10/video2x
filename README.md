@@ -48,6 +48,8 @@ New:
 - **More than 8 bits end to end** for the ONNX processors: 10-bit sources keep
   their precision.
 - With only `-w` or only `-h`, the other side keeps the source's shape.
+- **Interrupted runs can be continued** (`--resume`, or Resume in the window)
+  from the output file they left, after a stop as well as after a crash.
 - **A desktop program** (`video2x-gui`) in the same workspace: choose a video,
   what to do with it and the size, then start, pause or stop.
 

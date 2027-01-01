@@ -29,7 +29,7 @@ use ort::session::{RunOptions, Session};
 use ort::value::{DynValue, Tensor, ValueType};
 
 use super::onnx::{self, ort_err, rgb_planes_to_image, round_up, window_to_rgb_planes, ActiveProvider, SessionTuning};
-use super::{gpumem, ImageFilter};
+use super::{gpumem, Cancel, ImageFilter};
 use crate::config::{ColorFix, OnnxProvider, Processor, ProcessorConfig};
 use crate::convert::{Depth, Image, Resizer};
 use crate::error::{Error, Result};
@@ -129,6 +129,8 @@ struct Model {
     io: Io,
     /// Time spent inside ONNX Runtime since it was last taken.
     run_time: std::time::Duration,
+    /// Says when the run was stopped; checked before every model call.
+    cancel: Option<Cancel>,
 }
 
 fn err(e: ort::Error) -> Error {
@@ -298,7 +300,16 @@ impl Model {
             }
         };
         io.release_vae = !tensorrt;
-        let model = Model { enc_first, enc_next, dit, dec_first, dec_next, io, run_time: std::time::Duration::ZERO };
+        let model = Model {
+            enc_first,
+            enc_next,
+            dit,
+            dec_first,
+            dec_next,
+            io,
+            run_time: std::time::Duration::ZERO,
+            cancel: None,
+        };
         Ok((model, provider, tensorrt))
     }
 
@@ -422,6 +433,7 @@ impl Model {
         x: Tensor<f32>,
         memories: &mut Vec<DynValue>,
     ) -> Result<(Vec<i64>, Vec<f32>)> {
+        self.check_cancelled()?;
         let graph = match (decoder, first) {
             (false, true) => &mut self.enc_first,
             (false, false) => &mut self.enc_next,
@@ -434,8 +446,22 @@ impl Model {
         result
     }
 
+    fn cancelled(&self) -> bool {
+        self.cancel.as_ref().is_some_and(|cancel| cancel())
+    }
+
+    /// A clip takes many model calls; a stopped run leaves between two of
+    /// them instead of finishing the clip.
+    fn check_cancelled(&self) -> Result<()> {
+        if self.cancelled() {
+            return Err(Error::Processor("The run was stopped.".into()));
+        }
+        Ok(())
+    }
+
     /// Run the transformer: `vid` is `[t, h, w, 33]`; returns `[t, h, w, 16]`.
     fn denoise(&mut self, vid: Vec<f32>, t: usize, h: usize, w: usize) -> Result<Vec<f32>> {
+        self.check_cancelled()?;
         let mut inputs: Vec<(std::borrow::Cow<'_, str>, ort::session::SessionInputValue<'_>)> = Vec::new();
         inputs.push(("vid".into(), Tensor::from_array(([t, h, w, 2 * LATENT + 1], vid)).map_err(err)?.into()));
         for (m, shifted) in [false, true].into_iter().enumerate() {
@@ -527,11 +553,33 @@ struct Clips {
     emitted: usize,
     /// Restored frames `emitted..` that wait to be cross-faded with the next clip.
     tail: Vec<Planes>,
+    /// The tail came from an earlier run's output instead of a clip.
+    seeded: bool,
 }
 
 impl Clips {
     fn new(clip: usize, overlap: usize) -> Self {
-        Clips { clip, overlap, frames: VecDeque::new(), base: 0, clip_start: 0, emitted: 0, tail: Vec::new() }
+        Clips {
+            clip,
+            overlap,
+            frames: VecDeque::new(),
+            base: 0,
+            clip_start: 0,
+            emitted: 0,
+            tail: Vec::new(),
+            seeded: false,
+        }
+    }
+
+    /// Continue an earlier run: `previous` holds that run's frames for the
+    /// first frames that will be pushed. The first clip fades from them to
+    /// its own, as it would from a clip before it.
+    fn seed(&mut self, mut previous: Vec<Planes>) {
+        if self.base + self.frames.len() == 0 && self.emitted == 0 {
+            previous.truncate(self.overlap);
+            self.seeded = !previous.is_empty();
+            self.tail = previous;
+        }
     }
 
     /// Add a frame; returns the frames that became final.
@@ -563,8 +611,14 @@ impl Clips {
         F: FnMut(&[Arc<Image>]) -> Result<Vec<Planes>>,
     {
         let total = self.base + self.frames.len();
+        if self.seeded {
+            // No clip ran yet: the tail is an earlier run's, and every frame
+            // pushed still needs a clip. Fewer frames than the tail is long
+            // can be left.
+            self.tail.truncate(total);
+        }
         let covered = self.emitted + self.tail.len();
-        let done = if total > covered {
+        let done = if total > covered || (self.seeded && total > 0) {
             // Frames no clip has covered yet: run a last clip that ends at the
             // end of the video, reaching back for a full length where possible.
             let start = total.saturating_sub(self.clip).max(self.base).min(self.emitted);
@@ -607,6 +661,7 @@ impl Clips {
             }
         }
         self.tail.clear();
+        self.seeded = false;
 
         let keep = if last { 0 } else { self.overlap.min(restored.len().saturating_sub(skip)) };
         self.tail = restored.split_off(restored.len() - keep);
@@ -1025,14 +1080,37 @@ impl ImageFilter for SeedVr2 {
     fn push(&mut self, image: Arc<Image>) -> Result<Vec<Image>> {
         self.depth = image.depth();
         let engine = &mut self.engine;
-        let done = self.clips.push(image, |sources| engine.restore(sources))?;
-        Ok(self.to_images(done))
+        match self.clips.push(image, |sources| engine.restore(sources)) {
+            Ok(done) => Ok(self.to_images(done)),
+            // A stopped run: the clip in progress is given up.
+            Err(_) if self.engine.model.cancelled() => Ok(Vec::new()),
+            Err(e) => Err(e),
+        }
     }
 
     fn flush(&mut self) -> Result<Vec<Image>> {
         let engine = &mut self.engine;
-        let done = self.clips.flush(|sources| engine.restore(sources))?;
-        Ok(self.to_images(done))
+        match self.clips.flush(|sources| engine.restore(sources)) {
+            Ok(done) => Ok(self.to_images(done)),
+            Err(_) if self.engine.model.cancelled() => Ok(Vec::new()),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn set_cancel(&mut self, cancel: Cancel) {
+        self.engine.model.cancel = Some(cancel);
+    }
+
+    fn seed_frames(&self) -> usize {
+        self.clips.overlap
+    }
+
+    fn seed(&mut self, previous: Vec<Image>) {
+        let g = self.engine.geometry;
+        let fits = |image: &Image| image.width() as usize == g.out_w && image.height() as usize == g.out_h;
+        if previous.iter().all(fits) {
+            self.clips.seed(previous.iter().map(|image| window_to_rgb_planes(image, 0, 0, g.out_w, g.out_h)).collect());
+        }
     }
 
     fn scale(&self) -> u32 {
@@ -1064,7 +1142,13 @@ mod tests {
     /// frame, that index and the (possibly blended) clip number, plus the
     /// length of every clip that was run.
     fn run(total: usize, clip: usize, overlap: usize) -> (Vec<(f32, f32)>, Vec<usize>) {
+        run_seeded(total, clip, overlap, Vec::new())
+    }
+
+    /// The same, continuing an earlier run whose frames are `seed`.
+    fn run_seeded(total: usize, clip: usize, overlap: usize, seed: Vec<Planes>) -> (Vec<(f32, f32)>, Vec<usize>) {
         let mut clips = Clips::new(clip, overlap);
+        clips.seed(seed);
         let mut clip_no = 0usize;
         let mut lengths = Vec::new();
         let mut out = Vec::new();
@@ -1111,6 +1195,38 @@ mod tests {
         assert!((out[7].1 - (1.0 + 1.0 / 3.0)).abs() < 1e-4, "{}", out[7].1);
         assert!((out[8].1 - (1.0 + 2.0 / 3.0)).abs() < 1e-4, "{}", out[8].1);
         assert_eq!(out[9].1, 2.0);
+    }
+
+    #[test]
+    fn a_continued_run_fades_in_from_the_earlier_output() {
+        // The earlier run's frames count as clip 0.
+        let old = |n: usize| -> Vec<Planes> { (0..n).map(|i| vec![i as f32, 0.0]).collect() };
+        let (out, lengths) = run_seeded(16, 9, 2, old(2));
+        assert_eq!(lengths, vec![9, 9]);
+        assert_eq!(out.len(), 16);
+        assert!(out.iter().enumerate().all(|(i, f)| (f.0 - i as f32).abs() < 1e-3));
+        // Two thirds old, then one third old, then the new clip alone.
+        assert!((out[0].1 - 1.0 / 3.0).abs() < 1e-4, "{}", out[0].1);
+        assert!((out[1].1 - 2.0 / 3.0).abs() < 1e-4, "{}", out[1].1);
+        assert_eq!(out[2].1, 1.0);
+        // The next clip border is as always.
+        assert!(out[7].1 > 1.0 && out[7].1 < 2.0);
+
+        // More old frames than clips share: the extra ones are not used.
+        let (out, _) = run_seeded(16, 9, 2, old(5));
+        assert_eq!(out.len(), 16);
+        assert_eq!(out[2].1, 1.0);
+
+        // Fewer frames left than old frames given: each still comes back once.
+        for left in 1..=3 {
+            let (out, lengths) = run_seeded(left, 9, 4, old(4));
+            assert_eq!(lengths, vec![left]);
+            assert_eq!(out.len(), left);
+            assert!(out[0].1 > 0.0 && out[0].1 < 1.0, "{}", out[0].1);
+        }
+        // Nothing left at all: nothing comes back.
+        let (out, lengths) = run_seeded(0, 9, 4, old(4));
+        assert!(out.is_empty() && lengths.is_empty());
     }
 
     #[test]

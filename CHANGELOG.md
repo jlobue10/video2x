@@ -14,6 +14,8 @@ Version 7 is a rewrite of the program in Rust (`crates/`). The C++ sources are g
 - `video2x-gui`, a desktop program over the same library: file choice with drag and drop, presets for real-world footage, animation and frame interpolation, start / pause / stop, progress and a log.
 - `seedvr2` processor: SeedVR2 one-step diffusion video restoration through ONNX Runtime, with overlapping clips, tiling and a wavelet colour fix.
 - `onnx` processor: any single-image upscaling model in ONNX format (CUDA, TensorRT, DirectML or CPU).
+- `--resume` (Resume in the window) continues a run that was stopped or cut off, from the output file it left: the finished frames are copied without re-encoding and processing goes on after them. Works with every processor, including frame interpolation.
+- Stopping a SeedVR2 run takes effect within about a second instead of at the end of the clip in progress.
 - SeedVR2 runs its encoder and decoder through TensorRT when TensorRT is installed and 24 GB of video memory is free: about 1.7 times the speed (0.7 fps instead of 0.4 at 1080p on an RTX 5090) for the same picture.
 - 16-bit frames inside the pipeline, so sources with more than 8 bits keep their precision through the ONNX processors.
 - With only `-w` or only `-h`, the other side keeps the shape of the source.
@@ -29,6 +31,7 @@ Version 7 is a rewrite of the program in Rust (`crates/`). The C++ sources are g
 - H.264 output of a source with more than 8 bits defaults to 8-bit.
 - The build uses Cargo; CMake only builds the ncnn helper library. Supported toolchains: MSYS2 UCRT64 on Windows, FFmpeg 8 or newer on Linux.
 - Separate audio and subtitle stream copying options.
+- Matroska output is written in clusters of one second instead of five, so less is lost when a run is cut off.
 
 ### Removed
 

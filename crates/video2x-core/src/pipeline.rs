@@ -19,6 +19,7 @@ use crate::encoder::Encoder;
 use crate::error::{Error, Result};
 use crate::ff::{self, Frame, Packet, Rational};
 use crate::processors::{self, ProcessorInstance};
+use crate::resume::{self, Replay, Takeover};
 
 /// Frames (or packets) buffered between two pipeline stages.
 const QUEUE_DEPTH: usize = 6;
@@ -40,6 +41,7 @@ pub struct Control {
     state: AtomicU8,
     processed: AtomicI64,
     total: AtomicI64,
+    resumed: AtomicI64,
 }
 
 impl Control {
@@ -82,6 +84,17 @@ impl Control {
     /// Output frames produced so far.
     pub fn processed_frames(&self) -> i64 {
         self.processed.load(Ordering::Relaxed)
+    }
+
+    /// Output frames taken over from an earlier, interrupted run. They are
+    /// part of [`Control::processed_frames`] but cost this run no work.
+    pub fn resumed_frames(&self) -> i64 {
+        self.resumed.load(Ordering::Relaxed)
+    }
+
+    fn set_taken_over(&self, frames: usize) {
+        self.resumed.store(frames as i64, Ordering::Relaxed);
+        self.processed.store(frames as i64, Ordering::Relaxed);
     }
 
     /// Expected number of output frames; 0 when unknown.
@@ -218,11 +231,25 @@ impl Sink<'_> {
     }
 }
 
+/// Where processing starts: at the first frame, or where an earlier run stopped.
+#[derive(Default)]
+struct Start {
+    /// Output frames already in the file.
+    out_index: i64,
+    /// Decoded input frames from the starting point on, which the replay
+    /// has read already.
+    frames: Vec<Frame>,
+    /// The first of `frames` is the last source frame of the earlier run:
+    /// an interpolator needs it as the left neighbour and does not emit it.
+    prime_first: bool,
+}
+
 pub struct VideoProcessor {
     proc_cfg: ProcessorConfig,
     enc_cfg: EncoderConfig,
     hwaccel: Option<String>,
     benchmark: bool,
+    resume: bool,
     control: Arc<Control>,
 }
 
@@ -231,7 +258,15 @@ impl VideoProcessor {
     /// `d3d11va`, `vaapi`, ...). In benchmark mode nothing is encoded or written.
     pub fn new(proc_cfg: ProcessorConfig, enc_cfg: EncoderConfig, hwaccel: Option<String>, benchmark: bool) -> Self {
         let hwaccel = hwaccel.filter(|h| !h.is_empty() && h != "none");
-        VideoProcessor { proc_cfg, enc_cfg, hwaccel, benchmark, control: Arc::new(Control::default()) }
+        VideoProcessor { proc_cfg, enc_cfg, hwaccel, benchmark, resume: false, control: Arc::new(Control::default()) }
+    }
+
+    /// Continue an interrupted run of the same input with the same settings
+    /// from the output file it left, instead of starting over. Without such
+    /// a file the run starts from the beginning. See [`crate::resume`].
+    pub fn with_resume(mut self, resume: bool) -> Self {
+        self.resume = resume;
+        self
     }
 
     /// Handle for progress reporting and pause / resume / abort from other threads.
@@ -242,6 +277,7 @@ impl VideoProcessor {
     /// Process `input` into `output`. Blocks until done, aborted or failed.
     pub fn process(&self, input: &Path, output: Option<&Path>) -> Result<()> {
         self.control.processed.store(0, Ordering::Relaxed);
+        self.control.resumed.store(0, Ordering::Relaxed);
         self.control.total.store(0, Ordering::Relaxed);
         self.control.set(State::Running);
         let result = self.run(input, output);
@@ -257,6 +293,14 @@ impl VideoProcessor {
     }
 
     fn run(&self, input: &Path, output: Option<&Path>) -> Result<()> {
+        self.run_with(input, output, |info| processors::create(&self.proc_cfg, info))
+    }
+
+    /// `create` builds the processor for the input and says the output size.
+    fn run_with<F>(&self, input: &Path, output: Option<&Path>, create: F) -> Result<()>
+    where
+        F: FnOnce(&StreamInfo) -> Result<(ProcessorInstance, (i32, i32))>,
+    {
         self.proc_cfg.validate()?;
         let output = match (self.benchmark, output) {
             (true, _) => None,
@@ -273,14 +317,18 @@ impl VideoProcessor {
             None => None,
         };
 
-        let decoder = Decoder::open(input, hw.as_ref().map(|(k, d)| (*k, d)))?;
+        let mut decoder = Decoder::open(input, hw.as_ref().map(|(k, d)| (*k, d)))?;
         let info = *decoder.info();
         let mul = self.proc_cfg.processor.frame_multiplier();
         let plan = TimePlan::new(info.time_base, info.frame_rate, mul, self.enc_cfg.recalculate_pts)?;
         if plan.is_cfr() && !self.enc_cfg.recalculate_pts {
             log::warn!("The input time base is unusable; writing constant frame rate timestamps");
         }
-        let (mut processor, (out_w, out_h)) = processors::create(&self.proc_cfg, &info)?;
+        let (mut processor, (out_w, out_h)) = create(&info)?;
+        if let ProcessorInstance::Filter(filter) = &mut processor {
+            let control = Arc::clone(&self.control);
+            filter.set_cancel(Arc::new(move || control.state() == State::Aborted));
+        }
         log::info!(
             "Input: {}x{} {} at {:.3} fps; output: {}x{}",
             info.width,
@@ -291,7 +339,18 @@ impl VideoProcessor {
             out_h
         );
 
-        let encoder = match output {
+        // Dropped after the encoder (declared before it), so a failure
+        // before the old frames are copied puts the unfinished file back.
+        let mut takeover: Option<Takeover> = match output {
+            Some(path) if self.resume => resume::take_over(input, path, &self.proc_cfg, &self.enc_cfg)?,
+            Some(path) => {
+                resume::remove_part(path);
+                None
+            }
+            None => None,
+        };
+
+        let mut encoder = match output {
             Some(path) => Some(Encoder::open(
                 path,
                 &decoder,
@@ -305,6 +364,13 @@ impl VideoProcessor {
             )?),
             None => None,
         };
+
+        if let (Some(path), Some(enc)) = (output, &encoder) {
+            if let Some(takeover) = &takeover {
+                takeover.check_stream(enc.stream_hash())?;
+            }
+            resume::write_marker(input, path, &self.proc_cfg, &self.enc_cfg, enc.stream_hash())?;
+        }
 
         if info.total_frames > 0 {
             self.control.total.store(info.total_frames * i64::from(mul), Ordering::Relaxed);
@@ -330,13 +396,44 @@ impl VideoProcessor {
             );
         }
 
-        // Stage 1: demux + decode (+ BGR conversion for the image processors).
         let copy_packets = encoder.is_some() && (self.enc_cfg.copy_audio_streams || self.enc_cfg.copy_subtitle_streams);
+        let image_depth = want_images.then_some(depth);
+
+        // Continuing an earlier run: carry its frames over first.
+        let mut start = Start::default();
+        if let (Some(taken), Some(enc)) = (&mut takeover, &mut encoder) {
+            let seed = match &processor {
+                ProcessorInstance::Filter(filter) => filter.seed_frames(),
+                _ => 0,
+            };
+            let replayed =
+                self.replay(taken.partial(), &mut decoder, enc, &plan, &info, copy_packets, mul as usize, seed)?;
+            let Some((replayed, old_frames)) = replayed else {
+                // Stopped while copying: the unfinished file is put back.
+                return Ok(());
+            };
+            taken.keep();
+            if let ProcessorInstance::Filter(filter) = &mut processor {
+                let mut to_bgr = ToBgr::new();
+                let previous: Result<Vec<Image>> =
+                    old_frames.iter().map(|frame| to_bgr.convert(frame, &info.color, depth)).collect();
+                filter.seed(previous?);
+            }
+            if replayed.out_index > 0 {
+                log::info!("Continuing after frame {} of the earlier run", replayed.out_index);
+            } else {
+                log::warn!("Nothing of the unfinished output could be reused; starting from the beginning");
+            }
+            start = replayed;
+        }
+        let Start { out_index, frames: start_frames, prime_first } = start;
+
+        // Stage 1: demux + decode (+ BGR conversion for the image processors).
         let (dec_tx, dec_rx) = sync_channel::<Decoded>(QUEUE_DEPTH);
         let dec_control = Arc::clone(&self.control);
         let dec_thread = thread::Builder::new()
             .name("v2x-decode".into())
-            .spawn(move || decode_loop(decoder, dec_tx, &dec_control, want_images.then_some(depth), copy_packets))?;
+            .spawn(move || decode_loop(decoder, dec_tx, &dec_control, image_depth, copy_packets, start_frames))?;
 
         // Stage 3: conversion to the encoder's format + encode + mux.
         let (enc_tx, enc_thread) = match encoder {
@@ -352,8 +449,8 @@ impl VideoProcessor {
         };
 
         // Stage 2 runs here.
-        let mut sink = Sink { tx: enc_tx, control: &self.control, out_index: 0 };
-        let proc_result = self.process_loop(&mut processor, dec_rx, &mut sink, &plan, &info);
+        let mut sink = Sink { tx: enc_tx, control: &self.control, out_index };
+        let proc_result = self.process_loop(&mut processor, dec_rx, &mut sink, &plan, &info, prime_first);
 
         // Closing the queue lets the encoder flush and finalize the file.
         drop(sink);
@@ -361,6 +458,14 @@ impl VideoProcessor {
             .map(|h| h.join().unwrap_or_else(|_| Err(Error::Processor("The encoder thread panicked".into()))));
         let dec_result =
             dec_thread.join().unwrap_or_else(|_| Err(Error::Processor("The decoder thread panicked".into())));
+
+        if let (Some(path), Some(Ok(()))) = (output, &enc_result) {
+            // The new file is closed and holds everything the old one did.
+            resume::remove_part(path);
+            if dec_result.is_ok() && proc_result.is_ok() && self.control.state() != State::Aborted {
+                resume::remove_marker(path);
+            }
+        }
 
         // An encoder failure is the root cause of a failed hand-off, so it wins.
         if let Some(Err(e)) = enc_result {
@@ -370,6 +475,92 @@ impl VideoProcessor {
         proc_result
     }
 
+    /// Read the input again from its start without processing it, and copy
+    /// the earlier run's video packets into the new output for as long as
+    /// they are the frames the input leads to. Other streams are copied as
+    /// usual. `None` when the run was stopped meanwhile.
+    #[allow(clippy::too_many_arguments)]
+    fn replay(
+        &self,
+        partial: &resume::Partial,
+        decoder: &mut Decoder,
+        encoder: &mut Encoder,
+        plan: &TimePlan,
+        info: &StreamInfo,
+        copy_packets: bool,
+        mul: usize,
+        seed: usize,
+    ) -> Result<Option<(Start, Vec<Frame>)>> {
+        log::info!("Continuing an unfinished run: carrying over the {} frames it may hold", partial.frames());
+        let mul = mul.max(1);
+        // The input frame that processing starts with once `kept` output
+        // frames are carried over. An interpolator starts one frame early.
+        let first_input = |kept: usize| if mul == 1 { kept } else { kept.saturating_sub(1) / mul };
+
+        let mut replay = Replay::new(partial, mul, seed)?;
+        let mut packet = Packet::new()?;
+        let mut frame = Frame::new()?;
+        // Input frames (with their index) that may still have to be processed.
+        let mut held: VecDeque<(usize, Frame)> = VecDeque::new();
+        let mut inputs = 0usize;
+        let mut outputs = 0i64;
+        let mut prev_pts = 0i64;
+        let time_base = plan.time_base();
+
+        while !replay.is_done() {
+            while self.control.state() == State::Paused {
+                thread::sleep(Duration::from_millis(50));
+            }
+            if self.control.state() == State::Aborted {
+                return Ok(None);
+            }
+            if !decoder.read_packet(&mut packet)? {
+                decoder.send_packet(None)?;
+                replay.end_of_input();
+            } else if packet.stream_index() == info.stream_index {
+                decoder.send_packet(Some(&packet))?;
+            } else {
+                if copy_packets {
+                    encoder.write_packet(&mut packet)?;
+                }
+                continue;
+            }
+            // Everything the decoder has ready is taken, also once the
+            // replay is done: those frames are the first to be processed.
+            while let Received::Frame = decoder.receive_frame(&mut frame)? {
+                let pts = frame.pts();
+                if inputs > 0 {
+                    for step in 1..mul as i64 {
+                        replay.expect(plan.interp_pts(prev_pts, pts, step, outputs), time_base);
+                        outputs += 1;
+                    }
+                }
+                replay.expect(plan.frame_pts(pts, outputs), time_base);
+                outputs += 1;
+                prev_pts = pts;
+                held.push_back((inputs, std::mem::replace(&mut frame, Frame::new()?)));
+                inputs += 1;
+            }
+            let kept = replay.advance(encoder)?;
+            while held.front().is_some_and(|(index, _)| *index < first_input(kept)) {
+                held.pop_front();
+            }
+            self.control.set_taken_over(kept);
+        }
+
+        let (kept, old_frames) = replay.finish(encoder)?;
+        while held.front().is_some_and(|(index, _)| *index < first_input(kept)) {
+            held.pop_front();
+        }
+        self.control.set_taken_over(kept);
+        let start = Start {
+            out_index: kept as i64,
+            frames: held.into_iter().map(|(_, frame)| frame).collect(),
+            prime_first: mul > 1 && kept > 0,
+        };
+        Ok(Some((start, old_frames)))
+    }
+
     fn process_loop(
         &self,
         processor: &mut ProcessorInstance,
@@ -377,6 +568,7 @@ impl VideoProcessor {
         sink: &mut Sink<'_>,
         plan: &TimePlan,
         info: &StreamInfo,
+        mut prime_first: bool,
     ) -> Result<()> {
         let mul = i64::from(self.proc_cfg.processor.frame_multiplier());
         let scene_threshold = match &self.proc_cfg.processor {
@@ -409,6 +601,12 @@ impl VideoProcessor {
                     }
                     ProcessorInstance::Interpolator(interpolator) => {
                         let image = Arc::new(image);
+                        if prime_first {
+                            // A continued run: this frame is already in the output.
+                            prime_first = false;
+                            prev = Some((image, pts));
+                            continue;
+                        }
                         if let Some((prev_image, prev_pts)) = &prev {
                             let scene_change = scene_threshold < 100.0
                                 && image_diff_percent(prev_image, &image).is_some_and(|d| d > scene_threshold);
@@ -479,6 +677,23 @@ impl VideoProcessor {
     }
 }
 
+/// Hand a decoded frame to the processing stage, as an image when the
+/// processor wants one. Returns `false` when the receiving side is gone.
+fn forward_frame(
+    frame: &mut Frame,
+    to_bgr: &mut ToBgr,
+    tx: &SyncSender<Decoded>,
+    image_depth: Option<Depth>,
+    color: &ColorInfo,
+) -> Result<bool> {
+    let pts = frame.pts();
+    let item = match image_depth {
+        Some(depth) => Decoded::Image { image: to_bgr.convert(frame, color, depth)?, pts },
+        None => Decoded::Frame(std::mem::replace(frame, Frame::new()?)),
+    };
+    Ok(tx.send(item).is_ok())
+}
+
 /// Decode until the decoder needs input (or is drained). Returns `false` when
 /// the receiving side is gone and decoding should stop.
 fn forward_frames(
@@ -493,12 +708,7 @@ fn forward_frames(
         match dec.receive_frame(frame)? {
             Received::Again | Received::Eof => return Ok(true),
             Received::Frame => {
-                let pts = frame.pts();
-                let item = match image_depth {
-                    Some(depth) => Decoded::Image { image: to_bgr.convert(frame, color, depth)?, pts },
-                    None => Decoded::Frame(std::mem::replace(frame, Frame::new()?)),
-                };
-                if tx.send(item).is_err() {
+                if !forward_frame(frame, to_bgr, tx, image_depth, color)? {
                     return Ok(false);
                 }
             }
@@ -512,11 +722,21 @@ fn decode_loop(
     control: &Control,
     image_depth: Option<Depth>,
     copy_packets: bool,
+    already_decoded: Vec<Frame>,
 ) -> Result<()> {
     let info = *dec.info();
     let mut packet = Packet::new()?;
     let mut frame = Frame::new()?;
     let mut to_bgr = ToBgr::new();
+
+    // Frames a continued run decoded while it looked for its starting point.
+    for mut decoded in already_decoded {
+        if control.state() == State::Aborted
+            || !forward_frame(&mut decoded, &mut to_bgr, &tx, image_depth, &info.color)?
+        {
+            return Ok(());
+        }
+    }
 
     loop {
         if control.state() == State::Aborted {
@@ -565,6 +785,10 @@ fn encode_loop(mut enc: Encoder, rx: Receiver<ToEncode>, out_w: i32, out_h: i32,
     }
     enc.finish()
 }
+
+#[cfg(test)]
+#[path = "resume_tests.rs"]
+mod resume_tests;
 
 #[cfg(test)]
 mod tests {

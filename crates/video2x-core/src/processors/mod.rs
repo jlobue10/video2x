@@ -22,6 +22,10 @@ pub mod onnx;
 #[cfg(feature = "onnx")]
 pub mod seedvr2;
 
+/// Asked by a processor during long work: `true` means the run was stopped
+/// and the result is no longer wanted.
+pub type Cancel = Arc<dyn Fn() -> bool + Send + Sync>;
+
 /// A spatial filter over BGR images (upscaling, restoration, denoising).
 pub trait ImageFilter {
     /// Feed one image; returns the images that are ready, in display order.
@@ -40,6 +44,22 @@ pub trait ImageFilter {
     fn max_depth(&self) -> Depth {
         Depth::Eight
     }
+
+    /// Let the filter give up work in progress when the run is stopped. A
+    /// `push` that was given up returns no images.
+    fn set_cancel(&mut self, _cancel: Cancel) {}
+
+    /// How many frames of an interrupted run's output the filter wants to
+    /// see when that run is continued. Filters whose frames depend on their
+    /// neighbours use them to join the new frames to the old ones.
+    fn seed_frames(&self) -> usize {
+        0
+    }
+
+    /// Called before the first `push` of a continued run with the earlier
+    /// output's frames for the first `previous.len()` images that will be
+    /// pushed. The filter still returns its own frames for those.
+    fn seed(&mut self, _previous: Vec<Image>) {}
 }
 
 /// Synthesizes frames between two consecutive frames.

@@ -12,6 +12,10 @@
    The resulting size is shown beside it.
 4. Press Start. Pause, Resume and Stop work while it runs; a stopped file
    plays normally up to where it got.
+5. To go on with a video that was stopped, or cut off by a crash or a power
+   cut, press Start again with the same choices. The window offers **Resume**,
+   which continues where the file ends, and **Start over**. See
+   [Continuing an interrupted run](#continuing-an-interrupted-run).
 
 The result is saved beside the input as `<name>_<what>.mkv` unless you choose
 another place. MKV is the default because it holds every audio and subtitle
@@ -19,8 +23,7 @@ format the input may have. "Log" at the right shows what the program is doing,
 including the equivalent `video2x` command line.
 
 Closing the window while a video is being processed stops it first, so the
-file stays playable; with SeedVR2 that waits for the clip in progress.
-Closing a second time ends the program at once.
+file stays playable. Closing a second time ends the program at once.
 
 For scripts and documentation, the window takes a few options:
 `video2x-gui [video] [--start] [--screenshot <file.png> [--screenshot-after <seconds>]]`.
@@ -54,6 +57,39 @@ video2x -i input.mp4 -o output.mp4 -p rife -m 2
 # Any ONNX upscaling model
 video2x -i input.mp4 -o output.mkv -p onnx --onnx-model model.onnx
 ```
+
+## Continuing an interrupted run
+
+Long jobs get interrupted. Run the same command again with `--resume` (in the
+window: Start, then Resume) and the work goes on where the output file ends:
+
+```
+video2x -i input.mp4 -o output.mkv -p seedvr2 -h 1080 --resume
+```
+
+The frames already in the file are copied over as they are, without encoding
+them again, and the input is only decoded up to that point, which takes
+seconds to a few minutes. The finished file has the same frames and
+timestamps as an uninterrupted run. With SeedVR2 the first frames after the
+join are cross-faded with the old ones, as they are between two clips.
+
+What to know:
+
+- The input and the settings must be the same as before. A small file
+  `<output>.v2x-resume` beside the output records them while a run is
+  unfinished, and is removed when the run completes. With other settings
+  `--resume` refuses instead of replacing hours of work; without `--resume`
+  the output is replaced, as always.
+- After a stop (Stop, `q`, Ctrl+C) every finished frame is in the file. After
+  a crash or a power cut, the last frames the encoder was still holding are
+  missing, up to about a hundred with `libx264`; they are done again.
+- Use `.mkv` for long jobs. A Matroska file that was cut off can still be
+  read; an MP4 file is only readable after a stop, so after a crash an `.mp4`
+  job starts over.
+- While a run is being continued the old file is kept as
+  `<output>.v2x-part` until the new one is complete or stopped, so the disk
+  needs room for the unfinished file twice.
+- `--resume` on an output that is already complete leaves it alone and says so.
 
 ## Output size
 

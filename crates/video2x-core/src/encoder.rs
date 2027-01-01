@@ -33,6 +33,9 @@ pub struct Encoder {
     packet: Packet,
     header_written: bool,
     finished: bool,
+    /// Decoding timestamp of the last packet copied from an earlier output;
+    /// the encoder's first packets must come after it.
+    copied_dts: Option<i64>,
 }
 
 // SAFETY: the contexts are owned exclusively by this value and FFmpeg does not
@@ -159,6 +162,7 @@ impl Encoder {
             packet: Packet::new()?,
             header_written: false,
             finished: false,
+            copied_dts: None,
         };
 
         // SAFETY: all pointers below come from the two format contexts (both
@@ -356,6 +360,23 @@ impl Encoder {
             }
             enc.stream_map = stream_map;
 
+            if is_matroska {
+                // Matroska collects packets into clusters and writes a
+                // cluster when it is full: by default after five seconds of
+                // video, which is minutes of work for a slow model. Shorter
+                // clusters put frames on disk sooner, so a run that is cut
+                // off loses less.
+                let ret = sys::av_opt_set(
+                    ofmt_ctx as *mut c_void,
+                    c"cluster_time_limit".as_ptr(),
+                    c"1000".as_ptr(),
+                    AV_OPT_SEARCH_CHILDREN,
+                );
+                if ret < 0 {
+                    log::debug!("Could not shorten the Matroska clusters: {}", ff::err_string(ret));
+                }
+            }
+
             if ((*oformat).flags & sys::AVFMT_NOFILE as c_int) == 0 {
                 ff::check(
                     sys::avio_open(&mut (*ofmt_ctx).pb, c_path.as_ptr(), sys::AVIO_FLAG_WRITE as c_int),
@@ -372,6 +393,50 @@ impl Encoder {
     pub fn pix_fmt(&self) -> sys::AVPixelFormat {
         // SAFETY: enc_ctx is valid once `open` returned.
         unsafe { (*self.enc_ctx).pix_fmt }
+    }
+
+    /// A hash of what a decoder has to know about the video stream beyond
+    /// its packets. Packets of an earlier output can only be carried over
+    /// into this one when it is the same as it was then.
+    pub fn stream_hash(&self) -> u64 {
+        let mut hash = 0xcbf2_9ce4_8422_2325u64;
+        let mut add = |bytes: &[u8]| {
+            for &b in bytes {
+                hash ^= u64::from(b);
+                hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        };
+        // SAFETY: enc_ctx is valid once `open` returned; extradata is either
+        // NULL or `extradata_size` bytes long.
+        unsafe {
+            let ctx = self.enc_ctx;
+            for v in [(*ctx).codec_id as i64, (*ctx).width.into(), (*ctx).height.into(), (*ctx).pix_fmt as i64] {
+                add(&v.to_le_bytes());
+            }
+            if !(*ctx).extradata.is_null() && (*ctx).extradata_size > 0 {
+                add(std::slice::from_raw_parts((*ctx).extradata, (*ctx).extradata_size as usize));
+            }
+        }
+        hash
+    }
+
+    /// Write a video packet taken from an earlier output of the same stream.
+    /// `pts` and `dts` are its timestamps in `time_base` units.
+    pub fn write_copied_video(&mut self, packet: &mut Packet, time_base: Rational, pts: i64, dts: i64) -> Result<()> {
+        // SAFETY: the packet is valid and exclusively borrowed; the output
+        // stream index came from this context.
+        unsafe {
+            let out_stream = *(*self.ofmt_ctx).streams.add(self.out_vstream as usize);
+            let p = packet.as_mut_ptr();
+            (*p).pts = pts;
+            (*p).dts = dts;
+            sys::av_packet_rescale_ts(p, time_base, (*out_stream).time_base);
+            (*p).stream_index = self.out_vstream;
+            (*p).pos = -1;
+            self.copied_dts = Some((*p).dts);
+            ff::check(sys::av_interleaved_write_frame(self.ofmt_ctx, p), "Error muxing a copied video packet")?;
+        }
+        Ok(())
     }
 
     /// Encode one frame. Its `pts` must be in the time base given to `open`.
@@ -420,6 +485,15 @@ impl Encoder {
                 let out_stream = *(*self.ofmt_ctx).streams.add(self.out_vstream as usize);
                 sys::av_packet_rescale_ts(pkt, (*self.enc_ctx).time_base, (*out_stream).time_base);
                 (*pkt).stream_index = self.out_vstream;
+                // Right after copied packets, keep decoding order intact.
+                if let Some(last) = self.copied_dts {
+                    if (*pkt).dts != ff::NOPTS && (*pkt).dts <= last {
+                        (*pkt).dts = last + 1;
+                        self.copied_dts = Some(last + 1);
+                    } else {
+                        self.copied_dts = None;
+                    }
+                }
                 let ret = sys::av_interleaved_write_frame(self.ofmt_ctx, pkt);
                 sys::av_packet_unref(pkt);
                 ff::check(ret, "Error muxing video packet")?;

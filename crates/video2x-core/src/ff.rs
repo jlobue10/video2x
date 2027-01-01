@@ -300,3 +300,114 @@ pub fn set_ffmpeg_log_level(level: c_int) {
     // SAFETY: simple global setter.
     unsafe { sys::av_log_set_level(level) }
 }
+
+impl Packet {
+    pub fn pts(&self) -> i64 {
+        // SAFETY: ptr is valid for the lifetime of self.
+        unsafe { (*self.ptr).pts }
+    }
+
+    pub fn dts(&self) -> i64 {
+        // SAFETY: as above.
+        unsafe { (*self.ptr).dts }
+    }
+
+    pub fn is_corrupt(&self) -> bool {
+        // SAFETY: as above.
+        unsafe { (*self.ptr).flags & sys::AV_PKT_FLAG_CORRUPT != 0 }
+    }
+}
+
+impl Packet {
+    /// Another reference to the same data.
+    pub fn try_clone(&self) -> Result<Packet> {
+        // SAFETY: ptr is valid; NULL (out of memory) is handled.
+        let ptr = unsafe { sys::av_packet_clone(self.ptr) };
+        if ptr.is_null() {
+            return Err(Error::Processor("out of memory copying a packet".into()));
+        }
+        Ok(Packet { ptr })
+    }
+
+    pub fn size(&self) -> usize {
+        // SAFETY: ptr is valid for the lifetime of self.
+        unsafe { (*self.ptr).size.max(0) as usize }
+    }
+
+    pub fn is_key(&self) -> bool {
+        // SAFETY: as above.
+        unsafe { (*self.ptr).flags & sys::AV_PKT_FLAG_KEY != 0 }
+    }
+}
+
+/// `AVBSFContext` from libavcodec's `bsf.h`, which the bindings leave out.
+#[repr(C)]
+struct AvBsfContext {
+    av_class: *const std::os::raw::c_void,
+    filter: *const std::os::raw::c_void,
+    priv_data: *mut std::os::raw::c_void,
+    par_in: *mut sys::AVCodecParameters,
+    par_out: *mut sys::AVCodecParameters,
+    time_base_in: Rational,
+    time_base_out: Rational,
+}
+
+extern "C" {
+    fn av_bsf_get_by_name(name: *const c_char) -> *const std::os::raw::c_void;
+    fn av_bsf_alloc(filter: *const std::os::raw::c_void, ctx: *mut *mut AvBsfContext) -> c_int;
+    fn av_bsf_init(ctx: *mut AvBsfContext) -> c_int;
+    fn av_bsf_send_packet(ctx: *mut AvBsfContext, pkt: *mut sys::AVPacket) -> c_int;
+    fn av_bsf_receive_packet(ctx: *mut AvBsfContext, pkt: *mut sys::AVPacket) -> c_int;
+    fn av_bsf_free(ctx: *mut *mut AvBsfContext);
+}
+
+/// A bitstream filter that rewrites packets one for one (such as
+/// `h264_mp4toannexb`).
+pub struct BitstreamFilter {
+    ctx: *mut AvBsfContext,
+}
+
+// SAFETY: the context is owned exclusively and not tied to a thread.
+unsafe impl Send for BitstreamFilter {}
+
+impl BitstreamFilter {
+    /// `params` and `time_base` describe the stream the packets come from.
+    ///
+    /// # Safety
+    /// `params` must point to valid codec parameters.
+    pub(crate) unsafe fn new(name: &CStr, params: *const sys::AVCodecParameters, time_base: Rational) -> Result<Self> {
+        let filter = av_bsf_get_by_name(name.as_ptr());
+        if filter.is_null() {
+            return Err(Error::Processor(format!(
+                "This FFmpeg build has no '{}' bitstream filter",
+                name.to_string_lossy()
+            )));
+        }
+        let mut ctx = ptr::null_mut();
+        check(av_bsf_alloc(filter, &mut ctx), "Failed to allocate a bitstream filter")?;
+        // From here on Drop frees the context.
+        let this = BitstreamFilter { ctx };
+        check(sys::avcodec_parameters_copy((*ctx).par_in, params), "Failed to set up a bitstream filter")?;
+        (*ctx).time_base_in = time_base;
+        check(av_bsf_init(ctx), "Failed to start a bitstream filter")?;
+        Ok(this)
+    }
+
+    /// Rewrite `packet` in place.
+    pub fn apply(&mut self, packet: &mut Packet) -> Result<()> {
+        // SAFETY: both pointers are valid; send takes the packet's contents
+        // and receive fills the (now blank) packet again.
+        unsafe {
+            check(av_bsf_send_packet(self.ctx, packet.as_mut_ptr()), "Bitstream filter failed")?;
+            check(av_bsf_receive_packet(self.ctx, packet.as_mut_ptr()), "Bitstream filter failed")?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for BitstreamFilter {
+    fn drop(&mut self) {
+        // SAFETY: the context came from av_bsf_alloc and is freed once.
+        unsafe { av_bsf_free(&mut self.ctx) }
+    }
+}

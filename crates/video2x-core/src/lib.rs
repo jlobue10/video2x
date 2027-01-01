@@ -14,6 +14,7 @@ pub mod ff;
 pub mod pipeline;
 pub mod processors;
 pub mod resources;
+pub mod resume;
 
 pub use config::{EncoderConfig, Processor, ProcessorConfig};
 pub use error::{Error, Result};

@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 use video2x_core::decoder::Decoder;
+use video2x_core::resume::{self, Status};
 use video2x_core::{ff, processors};
 
 use crate::job::{self, Codec, Mode, Settings, SizeMode, SourceInfo, HEIGHT_PRESETS};
@@ -31,6 +32,8 @@ pub struct App {
     problem: Option<String>,
     /// Set after Start was pressed for an output that already exists.
     overwrite_pending: Option<PathBuf>,
+    /// That output is an unfinished run of the same job, which can be continued.
+    resume_offered: bool,
     /// The window was asked to close while a job runs.
     closing: bool,
     show_log: bool,
@@ -80,6 +83,7 @@ impl App {
             outcome: None,
             problem: None,
             overwrite_pending: None,
+            resume_offered: false,
             closing: false,
             show_log: false,
             start_pending: launch.start,
@@ -129,7 +133,10 @@ impl App {
         }
     }
 
-    fn start(&mut self, ctx: &egui::Context) {
+    /// Start the job. When the output exists already, the first call only
+    /// asks; the second one goes ahead, continuing the unfinished run that
+    /// is there if `resume` is set.
+    fn start(&mut self, ctx: &egui::Context, resume: bool) {
         self.problem = None;
         self.outcome = None;
         let prepared = self.settings.paths().and_then(|paths| {
@@ -148,18 +155,21 @@ impl App {
                 return;
             }
         };
-        if output.exists() && self.overwrite_pending.as_deref() != Some(output.as_path()) {
+        let encoder = self.settings.encoder_config();
+        let unfinished = resume::status(&input, &output, &processor, &encoder) == Status::Ready;
+        if (output.exists() || unfinished) && self.overwrite_pending.as_deref() != Some(output.as_path()) {
             self.overwrite_pending = Some(output);
+            self.resume_offered = unfinished;
             return;
         }
         self.overwrite_pending = None;
+        let resume = resume && unfinished;
 
         if let Ok(line) = self.settings.command_line(self.source.as_ref()) {
             log::info!("{line}");
         }
         let ctx = ctx.clone();
-        self.job =
-            Some(Job::start(&input, &output, processor, self.settings.encoder_config(), move || ctx.request_repaint()));
+        self.job = Some(Job::start(&input, &output, processor, encoder, resume, move || ctx.request_repaint()));
     }
 
     /// The output size the current choices give, when it can be told in advance.
@@ -285,7 +295,7 @@ impl eframe::App for App {
         }
 
         if std::mem::take(&mut self.start_pending) {
-            self.start(ctx);
+            self.start(ctx, false);
         }
         self.take_screenshot(ctx);
 
@@ -570,11 +580,20 @@ impl App {
                     job.stop();
                 }
             } else {
-                let label = if self.overwrite_pending.is_some() { "Overwrite" } else { "Start" };
+                let asking = self.overwrite_pending.is_some();
+                let resumable = asking && self.resume_offered;
+                let label = match (asking, resumable) {
+                    (false, _) => "Start",
+                    (true, true) => "Resume",
+                    (true, false) => "Overwrite",
+                };
                 if ui.add(egui::Button::new(egui::RichText::new(label).strong()).min_size(big)).clicked() {
-                    self.start(ctx);
+                    self.start(ctx, resumable);
                 }
-                if self.overwrite_pending.is_some() && ui.add(egui::Button::new("Cancel").min_size(big)).clicked() {
+                if resumable && ui.add(egui::Button::new("Start over").min_size(big)).clicked() {
+                    self.start(ctx, false);
+                }
+                if asking && ui.add(egui::Button::new("Cancel").min_size(big)).clicked() {
                     self.overwrite_pending = None;
                 }
             }
@@ -599,15 +618,23 @@ impl App {
                 text = format!("Paused.  {text}");
             } else if progress.processed == 0 {
                 text = format!("Loading the model…  {}", hms(progress.elapsed.as_secs()));
+            } else if progress.processed == progress.resumed {
+                text = format!("Picking up the earlier run…  {text}");
             }
             ui.label(text);
             return;
         }
         if let Some(path) = &self.overwrite_pending {
-            ui.colored_label(
-                ui.visuals().warn_fg_color,
-                format!("{} already exists. Press Overwrite to replace it.", path.display()),
-            );
+            let text = if self.resume_offered {
+                format!(
+                    "{} is an unfinished run with these settings. Resume continues it where it stopped; Start over \
+                     replaces it.",
+                    path.display()
+                )
+            } else {
+                format!("{} already exists. Press Overwrite to replace it.", path.display())
+            };
+            ui.colored_label(ui.visuals().warn_fg_color, text);
             return;
         }
         if let Some(problem) = &self.problem {

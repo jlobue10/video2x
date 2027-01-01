@@ -49,9 +49,11 @@ fn hms(total_secs: u64) -> String {
 }
 
 /// One-line progress text.
-fn progress_line(processed: i64, total: i64, elapsed: Duration) -> String {
+/// `resumed` of the `processed` frames were taken over from an earlier run
+/// and say nothing about the speed of this one.
+fn progress_line(processed: i64, resumed: i64, total: i64, elapsed: Duration) -> String {
     let secs = elapsed.as_secs_f64();
-    let fps = if secs > 0.0 { processed as f64 / secs } else { 0.0 };
+    let fps = if secs > 0.0 { (processed - resumed).max(0) as f64 / secs } else { 0.0 };
     let mut line = if total > 0 {
         let pct = (processed as f64 * 100.0 / total as f64).min(100.0);
         format!("frame={processed}/{total} ({pct:.2}%)")
@@ -162,7 +164,16 @@ fn run() -> u8 {
         return 1;
     }
 
-    let processor = VideoProcessor::new(proc_cfg, enc_cfg, Some(cli.hwaccel.clone()), cli.benchmark);
+    if let (false, Some(out)) = (cli.resume || cli.benchmark, &output) {
+        if video2x_core::resume::status(&input, out, &proc_cfg, &enc_cfg) == video2x_core::resume::Status::Ready {
+            log::warn!(
+                "'{}' is an unfinished run of this command and is being replaced; --resume would have continued it.",
+                out.display()
+            );
+        }
+    }
+    let processor =
+        VideoProcessor::new(proc_cfg, enc_cfg, Some(cli.hwaccel.clone()), cli.benchmark).with_resume(cli.resume);
     let control = processor.control();
 
     // First Ctrl+C stops gracefully (the output stays playable), the second one exits.
@@ -219,7 +230,7 @@ fn run() -> u8 {
         if !cli.no_progress && control.state() == State::Running {
             let (processed, total) = (control.processed_frames(), control.total_frames());
             if processed > 0 || total > 0 {
-                print!("\r\x1b[K{}", progress_line(processed, total, watch.elapsed()));
+                print!("\r\x1b[K{}", progress_line(processed, control.resumed_frames(), total, watch.elapsed()));
                 let _ = std::io::stdout().flush();
                 logger::set_needs_newline(true);
             }
@@ -245,11 +256,15 @@ fn run() -> u8 {
     log::info!("Video processed successfully");
 
     if cli.log_level <= LogLevel::Info {
-        let processed = control.processed_frames();
+        let resumed = control.resumed_frames();
+        let processed = control.processed_frames() - resumed;
         let secs = elapsed.as_secs_f64();
         println!("====== Video2X {} summary ======", if cli.benchmark { "Benchmark" } else { "Processing" });
         println!("Video file processed: {}", input.display());
         println!("Total frames processed: {processed}");
+        if resumed > 0 {
+            println!("Frames taken over from the earlier run: {resumed}");
+        }
         println!("Total time taken: {}", hms(elapsed.as_secs()));
         println!("Average processing speed: {:.2} FPS", if secs > 0.0 { processed as f64 / secs } else { 0.0 });
         if let (false, Some(out)) = (cli.benchmark, &output) {
@@ -281,15 +296,24 @@ mod tests {
     #[test]
     fn progress_text() {
         assert_eq!(
-            progress_line(50, 200, Duration::from_secs(10)),
+            progress_line(50, 0, 200, Duration::from_secs(10)),
             "frame=50/200 (25.00%); fps=5.00; elapsed=00:00:10; remaining=00:00:30"
         );
+        // Frames taken over from an earlier run do not count towards the speed.
+        assert_eq!(
+            progress_line(150, 100, 200, Duration::from_secs(10)),
+            "frame=150/200 (75.00%); fps=5.00; elapsed=00:00:10; remaining=00:00:10"
+        );
+        assert_eq!(
+            progress_line(100, 100, 200, Duration::from_secs(10)),
+            "frame=100/200 (50.00%); fps=0.00; elapsed=00:00:10"
+        );
         // No total, and no time elapsed yet: nothing divides by zero.
-        assert_eq!(progress_line(0, 0, Duration::ZERO), "frame=0; fps=0.00; elapsed=00:00:00");
-        assert_eq!(progress_line(5, 10, Duration::ZERO), "frame=5/10 (50.00%); fps=0.00; elapsed=00:00:00");
+        assert_eq!(progress_line(0, 0, 0, Duration::ZERO), "frame=0; fps=0.00; elapsed=00:00:00");
+        assert_eq!(progress_line(5, 0, 10, Duration::ZERO), "frame=5/10 (50.00%); fps=0.00; elapsed=00:00:00");
         // More frames than estimated never shows over 100% or a negative time.
         assert_eq!(
-            progress_line(210, 200, Duration::from_secs(10)),
+            progress_line(210, 0, 200, Duration::from_secs(10)),
             "frame=210/200 (100.00%); fps=21.00; elapsed=00:00:10; remaining=00:00:00"
         );
     }

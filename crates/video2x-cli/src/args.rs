@@ -120,6 +120,10 @@ pub struct Cli {
     #[arg(short = 'b', long)]
     pub benchmark: bool,
 
+    /// Continue an interrupted run of the same command from the output it left, instead of starting over
+    #[arg(long, conflicts_with = "benchmark")]
+    pub resume: bool,
+
     // ---- encoder ----
     /// Output codec
     #[arg(short = 'c', long, default_value = "libx264", help_heading = "Encoder options")]

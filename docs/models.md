@@ -123,8 +123,9 @@ The model invents detail. That is the point, and also the risk: small text and
 faces far from the camera can come out different from the source. Check the
 result before you replace an original.
 
-Once a clip has started it runs to its end; pausing and stopping take effect
-between clips.
+Stopping takes effect within about a second: the clip in progress is given
+up, and `--resume` (Resume in the window) does it again later. Pausing takes
+effect between clips.
 
 ## Other ONNX models
 

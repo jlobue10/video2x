@@ -46,6 +46,8 @@ pub fn hms(total_secs: u64) -> String {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Progress {
     pub processed: i64,
+    /// How many of those were taken over from an earlier, interrupted run.
+    pub resumed: i64,
     /// Expected number of output frames; 0 when unknown.
     pub total: i64,
     pub elapsed: Duration,
@@ -60,7 +62,7 @@ impl Progress {
     pub fn fps(&self) -> f64 {
         let secs = self.elapsed.as_secs_f64();
         if secs > 0.0 {
-            self.processed as f64 / secs
+            (self.processed - self.resumed).max(0) as f64 / secs
         } else {
             0.0
         }
@@ -69,7 +71,7 @@ impl Progress {
     /// Estimated time left, once there is something to estimate from.
     pub fn remaining(&self) -> Option<Duration> {
         let fps = self.fps();
-        (self.total > 0 && self.processed > 0 && fps > 0.0)
+        (self.total > 0 && self.processed > self.resumed && fps > 0.0)
             .then(|| Duration::from_secs_f64((self.total - self.processed).max(0) as f64 / fps))
     }
 
@@ -80,7 +82,7 @@ impl Progress {
             format!("Frame {}", self.processed)
         };
         let fps = self.fps();
-        if self.processed > 0 {
+        if self.processed > self.resumed {
             line.push_str(&if fps >= 10.0 { format!("  ·  {fps:.0} fps") } else { format!("  ·  {fps:.2} fps") });
         }
         line.push_str(&format!("  ·  {} elapsed", hms(self.elapsed.as_secs())));
@@ -121,9 +123,10 @@ impl Job {
         output: &Path,
         processor: ProcessorConfig,
         encoder: EncoderConfig,
+        resume: bool,
         wake: impl Fn() + Send + 'static,
     ) -> Job {
-        let video = VideoProcessor::new(processor, encoder, Some("none".into()), false);
+        let video = VideoProcessor::new(processor, encoder, Some("none".into()), false).with_resume(resume);
         let control = video.control();
         let (input, out) = (input.to_path_buf(), output.to_path_buf());
         let handle = thread::spawn(move || {
@@ -164,6 +167,7 @@ impl Job {
     pub fn progress(&self) -> Progress {
         Progress {
             processed: self.control.processed_frames(),
+            resumed: self.control.resumed_frames(),
             total: self.control.total_frames(),
             elapsed: self.watch.elapsed(),
         }
@@ -188,22 +192,31 @@ mod tests {
 
     #[test]
     fn progress_numbers() {
-        let p = Progress { processed: 60, total: 240, elapsed: Duration::from_secs(30) };
+        let p = Progress { processed: 60, resumed: 0, total: 240, elapsed: Duration::from_secs(30) };
         assert_eq!(p.fraction(), Some(0.25));
         assert_eq!(p.fps(), 2.0);
         assert_eq!(p.remaining(), Some(Duration::from_secs(90)));
         assert_eq!(p.text(), "Frame 60 of 240  ·  2.00 fps  ·  00:00:30 elapsed  ·  about 00:01:30 left");
 
         // Nothing done yet, total unknown: no guesses.
-        let p = Progress { processed: 0, total: 0, elapsed: Duration::from_secs(5) };
+        let p = Progress { processed: 0, resumed: 0, total: 0, elapsed: Duration::from_secs(5) };
         assert_eq!(p.fraction(), None);
         assert_eq!(p.remaining(), None);
         assert_eq!(p.text(), "Frame 0  ·  00:00:05 elapsed");
 
         // More frames than announced (estimates can be low): never above 100%.
-        let p = Progress { processed: 250, total: 240, elapsed: Duration::from_secs(10) };
+        let p = Progress { processed: 250, resumed: 0, total: 240, elapsed: Duration::from_secs(10) };
         assert_eq!(p.fraction(), Some(1.0));
         assert_eq!(p.remaining(), Some(Duration::ZERO));
+
+        // A continued run: the frames taken over count as done, not as speed.
+        let p = Progress { processed: 180, resumed: 120, total: 240, elapsed: Duration::from_secs(30) };
+        assert_eq!(p.fraction(), Some(0.75));
+        assert_eq!(p.fps(), 2.0);
+        assert_eq!(p.remaining(), Some(Duration::from_secs(30)));
+        let p = Progress { processed: 120, resumed: 120, total: 240, elapsed: Duration::from_secs(30) };
+        assert_eq!(p.remaining(), None);
+        assert_eq!(p.text(), "Frame 120 of 240  ·  00:00:30 elapsed");
         assert_eq!(hms(3725), "01:02:05");
     }
 }
