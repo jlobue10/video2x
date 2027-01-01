@@ -24,13 +24,16 @@ much slower and needs a large NVIDIA GPU.
 
 What to expect (RTX 5090, SeedVR2-3B in half precision):
 
-| Output    | Speed         | Video memory in use |
-| --------- | ------------- | ------------------- |
-| 1280x720  | about 0.8 fps | 15 to 20 GB         |
-| 1920x1080 | about 0.4 fps | 15 to 20 GB         |
+| Output    | With TensorRT | Without        |
+| --------- | ------------- | -------------- |
+| 1280x720  | about 1.5 fps | about 0.9 fps  |
+| 1920x1080 | about 0.7 fps | about 0.45 fps |
+
+Without TensorRT it needs about 20 GB of free video memory, with TensorRT
+about 24 GB. The picture is the same either way.
 
 It needs two downloads, neither of which is in the package because of their
-size.
+size, and TensorRT is an optional third.
 
 ### 1. ONNX Runtime with CUDA
 
@@ -74,6 +77,31 @@ dit.onnx  dit.onnx.data  vae_enc_first.onnx  vae_enc_next.onnx  vae_dec_first.on
 
 Another folder works too: `--seedvr2-model <folder>`.
 
+### 3. Optional: TensorRT, for nearly twice the speed
+
+Most of SeedVR2's time goes into its encoder and decoder (the VAE). NVIDIA's
+TensorRT compiles those two for your GPU, which makes the whole run about
+1.7 times as fast. ONNX Runtime 1.32.0 needs **TensorRT 10.14.1**:
+
+```
+pip download --no-deps --only-binary=:all: --platform win_amd64 --python-version 3.10 -d wheels ^
+    --extra-index-url https://pypi.nvidia.com tensorrt-cu12-libs==10.14.1.48
+```
+
+Copy every `.dll` from that `.whl` (1.9 GB) into the `onnxruntime` folder.
+On Linux, install TensorRT 10.14 so that `libnvinfer.so.10` is found.
+
+With `--onnx-provider auto` (the default) TensorRT is used when its libraries
+are in the `onnxruntime` folder and at least 24 GB of video memory is free;
+otherwise SeedVR2 runs as before. `--onnx-provider tensorrt` and
+`--onnx-provider cuda` force one or the other.
+
+The first run with a tile size compiles the VAE, which takes a few minutes and
+is announced in the log. The result is kept in `tensorrt-cache` inside the
+model folder (about 2 GB) and reused from then on; a new GPU, driver or
+TensorRT version compiles again. The transformer itself cannot go through
+TensorRT, so it always runs on CUDA.
+
 ### Running it
 
 ```
@@ -89,7 +117,7 @@ or a factor (`-s 2`). Options:
 | `--seedvr2-overlap`     | 4         | Frames shared by neighbouring clips and cross-faded, so clip borders do not show.                   |
 | `--seedvr2-seed`        | 666       | Noise seed. The same seed gives the same output.                                                   |
 | `--seedvr2-color-fix`   | `wavelet` | Keeps the colours of the source; `none` turns it off.                                              |
-| `--tile-size`           | 256       | Tile size in pixels for the encoder and decoder. Smaller needs less memory; 0 turns tiling off.     |
+| `--tile-size`           | 256       | Tile size in pixels for the encoder and decoder. Smaller needs less memory; 0 turns tiling off (not with TensorRT). |
 
 The model invents detail. That is the point, and also the risk: small text and
 faces far from the camera can come out different from the source. Check the
@@ -112,9 +140,9 @@ video2x -i input.mp4 -o output.mkv -p onnx --onnx-model 4xNomosWebPhoto_RealPLKS
 
 It needs the `onnxruntime` folder described above. `--onnx-provider` picks the
 execution provider: `auto` (CUDA, then DirectML, then CPU), `cuda`,
-`tensorrt`, `directml` or `cpu`. Only `cuda` and `cpu` have been tested; on
-CUDA these models are slower than the ncnn ones, so prefer `realesrgan` where
-one of its models fits.
+`tensorrt`, `directml` or `cpu`. Only `cuda` and `cpu` have been tested with
+these models; on CUDA they are slower than the ncnn ones, so prefer
+`realesrgan` where one of its models fits.
 
 Sources with more than 8 bits per sample keep their precision through `onnx`
 and `seedvr2` (16-bit frames inside). The ncnn processors work in 8 bits.

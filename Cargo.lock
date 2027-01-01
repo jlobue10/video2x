@@ -3313,6 +3313,7 @@ dependencies = [
  "ffmpeg-sys-next",
  "half",
  "libc",
+ "libloading 0.8.9",
  "log",
  "ort",
  "thiserror 2.0.30",

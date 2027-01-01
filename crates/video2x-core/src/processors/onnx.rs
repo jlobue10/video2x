@@ -115,7 +115,14 @@ pub fn environment(cfg: &OnnxRuntimeConfig) -> Result<&'static Environment> {
     let builder = ort::init_from(&library)
         .map_err(|e| Error::Resource(format!("Failed to load ONNX Runtime from '{}': {e}", library.display())))?;
     let env = builder.with_name("video2x").build().map_err(|e| ort_err("Failed to start ONNX Runtime", e))?;
-    env.set_log_level(LogLevel::Error);
+    // Diagnostics: VIDEO2X_ORT_LOG=warning|info|verbose shows ONNX Runtime's
+    // own messages (TensorRT's included).
+    env.set_log_level(match std::env::var("VIDEO2X_ORT_LOG").as_deref() {
+        Ok("verbose") => LogLevel::Verbose,
+        Ok("info") => LogLevel::Info,
+        Ok("warning") => LogLevel::Warning,
+        _ => LogLevel::Error,
+    });
     let env: &'static Environment = Box::leak(Box::new(env));
     *slot = Some(env);
     Ok(env)
@@ -153,7 +160,7 @@ impl ActiveProvider {
 }
 
 /// Per-session tuning.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct SessionTuning {
     /// Let cuDNN try every convolution algorithm (slow start, faster and often
     /// leaner afterwards). Worth it for 3D convolutions.
@@ -161,6 +168,25 @@ pub struct SessionTuning {
     /// Give memory back to the device after each run instead of keeping the
     /// arena at its peak size (for models sharing one GPU).
     pub lean_memory: bool,
+    /// Named (symbolic) dimensions of the model to set to constants, so shape
+    /// computations fold away.
+    pub fixed_dims: Vec<(String, i64)>,
+    /// Where TensorRT keeps its compiled engines (default: a `tensorrt-cache`
+    /// folder beside the model).
+    pub engine_cache: Option<PathBuf>,
+}
+
+/// Whether the TensorRT libraries sit beside ONNX Runtime, so its TensorRT
+/// provider works without further setup.
+pub fn tensorrt_available(rt: &OnnxRuntimeConfig) -> bool {
+    let Ok(library) = locate_runtime(rt.library.as_deref()) else { return false };
+    let Some(dir) = library.parent() else { return false };
+    let (provider, tensorrt) = if cfg!(windows) {
+        ("onnxruntime_providers_tensorrt.dll", "nvinfer_10.dll")
+    } else {
+        ("libonnxruntime_providers_tensorrt.so", "libnvinfer.so.10")
+    };
+    dir.join(provider).is_file() && dir.join(tensorrt).is_file()
 }
 
 fn cache_dir(model: &Path) -> PathBuf {
@@ -172,12 +198,12 @@ fn register_provider(
     provider: ActiveProvider,
     device: u32,
     model: &Path,
-    tuning: SessionTuning,
+    tuning: &SessionTuning,
 ) -> std::result::Result<(), String> {
     let device_id = device as i32;
     let result = match provider {
         ActiveProvider::TensorRt => {
-            let dir = cache_dir(model);
+            let dir = tuning.engine_cache.clone().unwrap_or_else(|| cache_dir(model));
             let _ = std::fs::create_dir_all(&dir);
             ep::TensorRT::default()
                 .with_device_id(device_id)
@@ -185,6 +211,7 @@ fn register_provider(
                 .with_engine_cache(true)
                 .with_engine_cache_path(dir.to_string_lossy())
                 .with_timing_cache(true)
+                .with_timing_cache_path(dir.to_string_lossy())
                 .register(builder)
         }
         ActiveProvider::Cuda => {
@@ -215,7 +242,7 @@ pub fn open_session(
     rt: &OnnxRuntimeConfig,
     device: u32,
     model: &Path,
-    tuning: SessionTuning,
+    tuning: &SessionTuning,
 ) -> Result<(Session, ActiveProvider)> {
     let env = environment(rt)?;
     let candidates: &[ActiveProvider] = match rt.provider {
@@ -236,6 +263,11 @@ pub fn open_session(
             // DirectML requires memory patterns off; the lean mode wants it too.
             builder = builder
                 .with_memory_pattern(false)
+                .map_err(|e| ort_err("Failed to configure the ONNX Runtime session", e))?;
+        }
+        for (name, size) in &tuning.fixed_dims {
+            builder = builder
+                .with_dimension_override(name, *size)
                 .map_err(|e| ort_err("Failed to configure the ONNX Runtime session", e))?;
         }
         if provider == ActiveProvider::DirectMl {
@@ -272,6 +304,44 @@ pub fn open_session(
         }
     }
     Err(Error::Processor(format!("Failed to load ONNX model '{}': {}", model.display(), failures.join("; "))))
+}
+
+/// Write a copy of `model` to `out` in which the named dimensions in `fixed`
+/// are constants and everything that follows from them (shape arithmetic,
+/// branches on sizes) is folded away. TensorRT needs such a graph when the
+/// original computes its shapes at run time.
+pub fn write_static_model(rt: &OnnxRuntimeConfig, model: &Path, out: &Path, fixed: &[(String, i64)]) -> Result<()> {
+    let env = environment(rt)?;
+    let cfg_err = |e: ort::Error| ort_err("Failed to prepare a fixed-size copy of the model", e);
+    let step = |src: &Path, dst: &Path, fixed: &[(String, i64)]| -> Result<u64> {
+        let mut builder = Session::builder(env)
+            .map_err(cfg_err)?
+            .with_optimization_level(GraphOptimizationLevel::Level1)
+            .map_err(|e| cfg_err(e.into()))?
+            .with_optimized_model_path(dst)
+            .map_err(|e| cfg_err(e.into()))?;
+        for (name, size) in fixed {
+            builder = builder.with_dimension_override(name, *size).map_err(|e| cfg_err(e.into()))?;
+        }
+        builder.commit_from_file(src).map_err(cfg_err)?;
+        Ok(std::fs::metadata(dst)?.len())
+    };
+    // One pass folds what is known so far, which makes more known: repeat
+    // until nothing changes.
+    let tmp = |i: usize| out.with_extension(format!("pass{i}.tmp"));
+    let mut size = step(model, &tmp(0), fixed)?;
+    let mut last = 0;
+    for i in 1..8 {
+        let next = step(&tmp(i - 1), &tmp(i), &[])?;
+        let _ = std::fs::remove_file(tmp(i - 1));
+        last = i;
+        if next == size {
+            break;
+        }
+        size = next;
+    }
+    std::fs::rename(tmp(last), out)?;
+    Ok(())
 }
 
 /// Resolve a model given as a path or as a name under `models/onnx`.
@@ -391,7 +461,7 @@ pub struct OnnxUpscaler {
 impl OnnxUpscaler {
     pub fn new(cfg: &ProcessorConfig, model: &str, expected_scale: Option<u32>) -> Result<Self> {
         let path = locate_model(model)?;
-        let (session, provider) = open_session(&cfg.onnx, cfg.device_index, &path, SessionTuning::default())?;
+        let (session, provider) = open_session(&cfg.onnx, cfg.device_index, &path, &SessionTuning::default())?;
 
         let bad_model = |what: &str| Error::Processor(format!("Unsupported ONNX model '{}': {what}", path.display()));
         let input = session.inputs().first().ok_or_else(|| bad_model("it has no inputs"))?;

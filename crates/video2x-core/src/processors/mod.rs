@@ -12,6 +12,8 @@ use crate::convert::{Depth, Image};
 use crate::decoder::StreamInfo;
 use crate::error::{Error, Result};
 
+#[cfg(feature = "onnx")]
+pub mod gpumem;
 pub mod libplacebo;
 #[cfg(feature = "ncnn")]
 pub mod ncnn;

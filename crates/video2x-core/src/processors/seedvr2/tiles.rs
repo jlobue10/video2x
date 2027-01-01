@@ -62,6 +62,23 @@ pub fn balanced_spans(len: usize, max_tile: usize, overlap: usize, align: usize)
         .collect()
 }
 
+/// Tiles of exactly `tile` units, as few as an overlap of at least `overlap`
+/// allows, spread evenly (starts on multiples of `align`). One fixed tile
+/// size for every frame size lets a compiled model be reused.
+pub fn even_spans(len: usize, tile: usize, overlap: usize, align: usize) -> Vec<Span> {
+    let align = align.max(1);
+    if tile == 0 || tile >= len || tile <= overlap {
+        return vec![Span { start: 0, end: len }];
+    }
+    let count = (len - overlap).div_ceil(tile - overlap);
+    (0..count)
+        .map(|i| {
+            let start = if i + 1 == count { len - tile } else { (len - tile) * i / (count - 1) / align * align };
+            Span { start, end: start + tile }
+        })
+        .collect()
+}
+
 /// Blend weights for each tile of an axis: 1 in the middle, a raised-cosine
 /// ramp over the part shared with a neighbour. Frame edges keep full weight.
 pub fn weights(spans: &[Span]) -> Vec<Vec<f32>> {
@@ -115,6 +132,26 @@ mod tests {
             assert!(s.iter().all(|t| t.len() == tile), "{s:?}");
             // Consecutive tiles overlap by at least `overlap`.
             assert!(s.windows(2).all(|p| p[0].end >= p[1].start + overlap), "{s:?}");
+        }
+    }
+
+    #[test]
+    fn even_tiles_keep_one_size() {
+        // A frame that fits (or no tiling) is one span of its own size.
+        assert_eq!(even_spans(100, 128, 16, 2), vec![Span { start: 0, end: 100 }]);
+        assert_eq!(even_spans(100, 0, 16, 2), vec![Span { start: 0, end: 100 }]);
+        for &(len, tile, overlap, align) in
+            &[(240, 32, 4, 2), (135, 32, 4, 1), (34, 32, 4, 2), (1920, 256, 32, 2), (1080, 256, 32, 2), (33, 32, 4, 2)]
+        {
+            let s = even_spans(len, tile, overlap, align);
+            assert_eq!(s[0].start, 0);
+            assert_eq!(s.last().unwrap().end, len);
+            assert!(s.iter().all(|t| t.len() == tile), "{s:?}");
+            assert!(s.windows(2).all(|p| p[0].end >= p[1].start + overlap && p[1].start > p[0].start), "{s:?}");
+            // All starts but the last sit on the alignment grid.
+            assert!(s[..s.len() - 1].iter().all(|t| t.start % align == 0), "{s:?}");
+            // No tile could be saved.
+            assert!((s.len() - 1) * (tile - overlap) + overlap < len, "{s:?}");
         }
     }
 
