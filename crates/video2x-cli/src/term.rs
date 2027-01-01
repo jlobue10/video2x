@@ -22,15 +22,7 @@ pub fn restore_console() {
 /// in the middle of a frame. The console is restored first.
 pub fn hard_exit(code: i32) -> ! {
     restore_console();
-    #[cfg(windows)]
-    win::terminate(code);
-    #[cfg(unix)]
-    // SAFETY: _exit has no preconditions.
-    unsafe {
-        libc::_exit(code)
-    }
-    #[cfg(not(any(windows, unix)))]
-    std::process::exit(code)
+    video2x_core::exit::terminate(code)
 }
 
 /// Reads single key presses without blocking while it is alive. On Unix it
@@ -137,8 +129,6 @@ mod win {
         fn SetConsoleMode(handle: *mut c_void, mode: u32) -> i32;
         fn GetConsoleOutputCP() -> u32;
         fn SetConsoleOutputCP(code_page: u32) -> i32;
-        fn GetCurrentProcess() -> *mut c_void;
-        fn TerminateProcess(process: *mut c_void, exit_code: u32) -> i32;
     }
 
     extern "C" {
@@ -172,15 +162,6 @@ mod win {
                 SetConsoleOutputCP(previous);
             }
         }
-    }
-
-    pub fn terminate(code: i32) -> ! {
-        // SAFETY: ends this process; nothing runs afterwards.
-        unsafe {
-            TerminateProcess(GetCurrentProcess(), code as u32);
-        }
-        // TerminateProcess on the own process does not return.
-        std::process::abort()
     }
 
     pub fn poll_key() -> Option<u8> {

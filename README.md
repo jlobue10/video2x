@@ -20,13 +20,18 @@ in Rust and extended for real-world footage.
 | `onnx`       | upscaling            | ONNX Runtime               | any single-image model in ONNX format          |
 | `rife`       | frame interpolation  | any Vulkan GPU (ncnn)      | higher frame rates                             |
 
+There are two programs over the same library: `video2x-gui`, a window, and
+`video2x`, the command line.
+
+![The Video2X window restoring a clip with SeedVR2](docs/images/gui.png)
+
 ```
 video2x -i input.mp4 -o output.mkv -p seedvr2 -h 1080
 video2x -i input.mp4 -o output.mp4 -p realesrgan -s 4
 video2x -i input.mp4 -o output.mp4 -p rife -m 2
 ```
 
-- [Using the program](docs/usage.md)
+- [Using the programs](docs/usage.md)
 - [Models, SeedVR2 and ONNX Runtime setup](docs/models.md)
 - [Building from source](docs/building.md)
 
@@ -43,6 +48,8 @@ New:
 - **More than 8 bits end to end** for the ONNX processors: 10-bit sources keep
   their precision.
 - With only `-w` or only `-h`, the other side keeps the source's shape.
+- **A desktop program** (`video2x-gui`) in the same workspace: choose a video,
+  what to do with it and the size, then start, pause or stop.
 
 Fixed or improved:
 
@@ -56,8 +63,9 @@ Fixed or improved:
 - The console code page is restored on exit (Windows).
 - H.264 output of a 10-bit source defaults to 8-bit, which players can decode.
 
-Not carried over: the Qt6 desktop program (it lives in a separate upstream
-repository), the container image, the AppImage and the distribution packages.
+Not carried over: the container image, the AppImage and the distribution
+packages. The upstream Qt6 desktop program is a separate project built on the
+C++ library; `video2x-gui` takes its place here.
 
 ## Requirements
 

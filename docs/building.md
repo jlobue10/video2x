@@ -6,6 +6,7 @@ The project is a Cargo workspace:
 | ------------------ | -------------------------------------------------------------------------------------------- |
 | `video2x-core`     | The library: decoding, encoding, the processors and the three-thread pipeline                |
 | `video2x`          | The command line program (`crates/video2x-cli`)                                              |
+| `video2x-gui`      | The desktop program (egui)                                                                   |
 | `video2x-ncnn-sys` | Builds ncnn and the Real-ESRGAN, Real-CUGAN and RIFE wrappers into one helper library (CMake) |
 
 You need Rust 1.92 or newer, a C++17 compiler, CMake, Ninja (optional, faster),

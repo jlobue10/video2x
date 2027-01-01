@@ -1,0 +1,25 @@
+[package]
+name = "video2x-gui"
+description = "Video2X desktop program: machine learning video upscaling and frame interpolation"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "video2x-gui"
+path = "src/main.rs"
+
+[features]
+default = ["ncnn", "onnx"]
+ncnn = ["video2x-core/ncnn"]
+onnx = ["video2x-core/onnx"]
+
+[dependencies]
+video2x-core = { path = "../video2x-core", default-features = false }
+eframe = { version = "0.33", default-features = false, features = ["accesskit", "default_fonts", "glow", "wayland", "x11"] }
+log = { workspace = true, features = ["std"] }
+rfd = "0.15"
+# Writes the picture for --screenshot.
+image = { version = "0.25", default-features = false, features = ["png"] }

@@ -4,6 +4,7 @@ members = [
     "crates/video2x-ncnn-sys",
     "crates/video2x-core",
     "crates/video2x-cli",
+    "crates/video2x-gui",
 ]
 
 [workspace.package]

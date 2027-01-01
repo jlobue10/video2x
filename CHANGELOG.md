@@ -11,6 +11,7 @@ Version 7 is a rewrite of the program in Rust (`crates/`). The C++ sources are g
 
 ### Added
 
+- `video2x-gui`, a desktop program over the same library: file choice with drag and drop, presets for real-world footage, animation and frame interpolation, start / pause / stop, progress and a log.
 - `seedvr2` processor: SeedVR2 one-step diffusion video restoration through ONNX Runtime, with overlapping clips, tiling and a wavelet colour fix.
 - `onnx` processor: any single-image upscaling model in ONNX format (CUDA, TensorRT, DirectML or CPU).
 - 16-bit frames inside the pipeline, so sources with more than 8 bits keep their precision through the ONNX processors.

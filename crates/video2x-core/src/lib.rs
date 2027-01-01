@@ -9,6 +9,7 @@ pub mod convert;
 pub mod decoder;
 pub mod encoder;
 pub mod error;
+pub mod exit;
 pub mod ff;
 pub mod pipeline;
 pub mod processors;

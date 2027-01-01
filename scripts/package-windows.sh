@@ -49,8 +49,7 @@ collect "$out/libvideo2x_ncnn.dll"
 
 cp -r "$root/models" "$out/models"
 cp "$root/LICENSE" "$root/NOTICE" "$root/README.md" "$out/"
-mkdir -p "$out/docs"
-cp "$root"/docs/*.md "$out/docs/"
+cp -r "$root/docs" "$out/docs"
 
 cd "$dist"
 rm -f "$name.zip"

@@ -1,4 +1,33 @@
-# Using the command line program
+# Using the programs
+
+## The window: `video2x-gui`
+
+![The Video2X window](images/gui.png)
+
+1. Choose a video with Browse, or drop one on the window.
+2. Pick what to do. The line below each choice says what it is good at. The
+   SeedVR2 choice needs two downloads first ([models.md](models.md)); the
+   window says so when they are missing, and starts on Real-ESRGAN.
+3. Pick the size: a height (the width keeps the source's shape) or a factor.
+   The resulting size is shown beside it.
+4. Press Start. Pause, Resume and Stop work while it runs; a stopped file
+   plays normally up to where it got.
+
+The result is saved beside the input as `<name>_<what>.mkv` unless you choose
+another place. MKV is the default because it holds every audio and subtitle
+format the input may have. "Log" at the right shows what the program is doing,
+including the equivalent `video2x` command line.
+
+Closing the window while a video is being processed stops it first, so the
+file stays playable; with SeedVR2 that waits for the clip in progress.
+Closing a second time ends the program at once.
+
+For scripts and documentation, the window takes a few options:
+`video2x-gui [video] [--start] [--screenshot <file.png> [--screenshot-after <seconds>]]`.
+`--start` begins at once with the default choices; `--screenshot` saves a
+picture of the window and closes it.
+
+## The command line: `video2x`
 
 ```
 video2x -i <input> -o <output> -p <processor> [options]

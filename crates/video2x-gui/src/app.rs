@@ -1,0 +1,684 @@
+//! The window.
+
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use eframe::egui;
+use video2x_core::decoder::Decoder;
+use video2x_core::{ff, processors};
+
+use crate::job::{self, Codec, Mode, Settings, SizeMode, SourceInfo, HEIGHT_PRESETS};
+use crate::logbuf;
+use crate::worker::{hms, Job, Outcome};
+use crate::Launch;
+
+const VIDEO_EXTENSIONS: &[&str] =
+    &["mp4", "mkv", "mov", "avi", "webm", "m4v", "ts", "m2ts", "mpg", "mpeg", "wmv", "flv", "vob", "ogv"];
+
+pub struct App {
+    settings: Settings,
+    /// The output name follows the input and the choices until the user edits it.
+    output_follows: bool,
+    source: Option<SourceInfo>,
+    source_error: Option<String>,
+    /// GPUs as (index, name); empty when none could be listed.
+    devices: Vec<(u32, String)>,
+    /// Encoders this build's FFmpeg has.
+    codecs: Vec<Codec>,
+    job: Option<Job>,
+    outcome: Option<Outcome>,
+    /// A problem with the choices, shown beside the Start button.
+    problem: Option<String>,
+    /// Set after Start was pressed for an output that already exists.
+    overwrite_pending: Option<PathBuf>,
+    /// The window was asked to close while a job runs.
+    closing: bool,
+    show_log: bool,
+    /// Start as soon as the window is up (--start).
+    start_pending: bool,
+    /// Save a picture of the window and close (--screenshot).
+    screenshot: Option<Screenshot>,
+}
+
+struct Screenshot {
+    path: PathBuf,
+    due: Instant,
+    requested: bool,
+}
+
+impl App {
+    pub fn new(cc: &eframe::CreationContext<'_>, launch: Launch) -> Self {
+        let ctx = cc.egui_ctx.clone();
+        logbuf::on_new_line(move || ctx.request_repaint());
+
+        let devices = processors::list_devices()
+            .map(|list| list.into_iter().map(|d| (d.index, d.name)).collect())
+            .unwrap_or_default();
+        let codecs: Vec<Codec> = Codec::ALL.into_iter().filter(|c| ff::encoder_exists(c.name())).collect();
+
+        let mut settings = Settings::default();
+        if !codecs.contains(&settings.codec) {
+            if let Some(first) = codecs.first() {
+                settings.codec = *first;
+                settings.quality = first.default_quality();
+            }
+        }
+        // Start on the fast general mode when SeedVR2's downloads are not there.
+        if seedvr2_problem().is_some() {
+            settings.mode = Mode::RealEsrganGeneral;
+        }
+        settings.normalize();
+
+        let mut app = App {
+            settings,
+            output_follows: true,
+            source: None,
+            source_error: None,
+            devices,
+            codecs,
+            job: None,
+            outcome: None,
+            problem: None,
+            overwrite_pending: None,
+            closing: false,
+            show_log: false,
+            start_pending: launch.start,
+            screenshot: launch.screenshot.map(|path| Screenshot {
+                path,
+                due: Instant::now() + launch.screenshot_after,
+                requested: false,
+            }),
+        };
+        if let Some(path) = launch.input {
+            app.set_input(&path);
+        }
+        app
+    }
+
+    fn running(&self) -> bool {
+        self.job.is_some()
+    }
+
+    fn set_input(&mut self, path: &Path) {
+        self.settings.input = path.to_string_lossy().into_owned();
+        self.input_changed();
+    }
+
+    /// Read the new input's properties and refresh what depends on them.
+    fn input_changed(&mut self) {
+        self.source = None;
+        self.source_error = None;
+        self.overwrite_pending = None;
+        let path = PathBuf::from(self.settings.input.trim());
+        if path.is_file() {
+            match probe(&path) {
+                Ok(info) => self.source = Some(info),
+                Err(e) => self.source_error = Some(e),
+            }
+        } else if !self.settings.input.trim().is_empty() {
+            self.source_error = Some("This file does not exist.".into());
+        }
+        self.refresh_output();
+    }
+
+    fn refresh_output(&mut self) {
+        self.overwrite_pending = None;
+        if self.output_follows && !self.settings.input.trim().is_empty() {
+            let suggested = job::suggested_output(Path::new(self.settings.input.trim()), &self.settings);
+            self.settings.output = suggested.to_string_lossy().into_owned();
+        }
+    }
+
+    fn start(&mut self, ctx: &egui::Context) {
+        self.problem = None;
+        self.outcome = None;
+        let prepared = self.settings.paths().and_then(|paths| {
+            let processor = self.settings.processor_config(self.source.as_ref())?;
+            if self.settings.mode.needs_onnx_runtime() {
+                if let Some(problem) = onnx_problem(self.settings.mode) {
+                    return Err(problem);
+                }
+            }
+            Ok((paths, processor))
+        });
+        let ((input, output), processor) = match prepared {
+            Ok(p) => p,
+            Err(e) => {
+                self.problem = Some(e);
+                return;
+            }
+        };
+        if output.exists() && self.overwrite_pending.as_deref() != Some(output.as_path()) {
+            self.overwrite_pending = Some(output);
+            return;
+        }
+        self.overwrite_pending = None;
+
+        if let Ok(line) = self.settings.command_line(self.source.as_ref()) {
+            log::info!("{line}");
+        }
+        let ctx = ctx.clone();
+        self.job =
+            Some(Job::start(&input, &output, processor, self.settings.encoder_config(), move || ctx.request_repaint()));
+    }
+
+    /// The output size the current choices give, when it can be told in advance.
+    fn output_size(&self) -> Option<(i32, i32)> {
+        let source = self.source.as_ref()?;
+        let cfg = self.settings.processor_config(Some(source)).ok()?;
+        let scale = match &cfg.processor {
+            video2x_core::Processor::RealEsrgan { scale, .. }
+            | video2x_core::Processor::RealCugan { scale, .. }
+            | video2x_core::Processor::SeedVr2 { scale, .. } => Some(*scale),
+            video2x_core::Processor::Rife { .. } => Some(1),
+            // An ONNX model's factor is only known once it is loaded.
+            video2x_core::Processor::Onnx { .. } | video2x_core::Processor::Libplacebo { .. } => None,
+        };
+        processors::output_dimensions(&cfg, source.width as i32, source.height as i32, scale).ok()
+    }
+}
+
+impl App {
+    /// --screenshot: ask for a picture of the window when it is due, save it
+    /// when it arrives, then close.
+    fn take_screenshot(&mut self, ctx: &egui::Context) {
+        let Some(shot) = &mut self.screenshot else { return };
+        let image = ctx.input(|i| {
+            i.events.iter().find_map(|e| match e {
+                egui::Event::Screenshot { image, .. } => Some(image.clone()),
+                _ => None,
+            })
+        });
+        if let Some(image) = image {
+            let [w, h] = image.size;
+            let saved =
+                image::save_buffer(&shot.path, image.as_raw(), w as u32, h as u32, image::ExtendedColorType::Rgba8);
+            if let Err(e) = saved {
+                eprintln!("Could not save {}: {e}", shot.path.display());
+            }
+            self.screenshot = None;
+            match &mut self.job {
+                Some(job) => {
+                    self.closing = true;
+                    job.stop();
+                }
+                None => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            }
+            return;
+        }
+        if !shot.requested && Instant::now() >= shot.due {
+            shot.requested = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::default()));
+        }
+        ctx.request_repaint_after(Duration::from_millis(50));
+    }
+}
+
+/// Open the file far enough to read the video stream's properties.
+fn probe(path: &Path) -> Result<SourceInfo, String> {
+    let decoder = Decoder::open(path, None).map_err(|e| e.to_string())?;
+    let info = decoder.info();
+    let fps =
+        if info.frame_rate.den != 0 { f64::from(info.frame_rate.num) / f64::from(info.frame_rate.den) } else { 0.0 };
+    Ok(SourceInfo {
+        width: info.width.max(0) as u32,
+        height: info.height.max(0) as u32,
+        fps,
+        frames: info.total_frames,
+        bits: ff::pix_fmt_depth(info.pix_fmt).max(8) as u32,
+    })
+}
+
+/// Why SeedVR2 cannot run here, if it cannot.
+fn seedvr2_problem() -> Option<String> {
+    onnx_problem(Mode::SeedVr2)
+}
+
+/// What is missing for a mode that runs through ONNX Runtime.
+fn onnx_problem(mode: Mode) -> Option<String> {
+    #[cfg(feature = "onnx")]
+    {
+        if processors::onnx::locate_runtime(None).is_err() {
+            return Some(
+                "ONNX Runtime was not found. Put it in an 'onnxruntime' folder beside the program; \
+                 docs/models.md lists what goes in it."
+                    .into(),
+            );
+        }
+        if mode == Mode::SeedVr2
+            && processors::seedvr2::locate_model(video2x_core::config::SEEDVR2_DEFAULT_MODEL).is_err()
+        {
+            return Some(
+                "The SeedVR2 model was not found. Download it into 'models/seedvr2-3b-fp16' beside the program; \
+                 docs/models.md has the link."
+                    .into(),
+            );
+        }
+        None
+    }
+    #[cfg(not(feature = "onnx"))]
+    {
+        let _ = mode;
+        Some("This build does not include the ONNX processors.".into())
+    }
+}
+
+fn reveal(path: &Path) {
+    #[cfg(windows)]
+    let _ = std::process::Command::new("explorer").arg("/select,").arg(path).spawn();
+    #[cfg(target_os = "macos")]
+    let _ = std::process::Command::new("open").arg("-R").arg(path).spawn();
+    #[cfg(all(unix, not(target_os = "macos")))]
+    if let Some(dir) = path.parent() {
+        let _ = std::process::Command::new("xdg-open").arg(dir).spawn();
+    }
+}
+
+impl eframe::App for App {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // Files dropped on the window.
+        if !self.running() {
+            let dropped: Option<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().find_map(|f| f.path.clone()));
+            if let Some(path) = dropped {
+                self.set_input(&path);
+            }
+        }
+
+        if std::mem::take(&mut self.start_pending) {
+            self.start(ctx);
+        }
+        self.take_screenshot(ctx);
+
+        // Closing while a job runs: stop it first, close when it has ended.
+        if ctx.input(|i| i.viewport().close_requested()) {
+            if let Some(job) = &mut self.job {
+                if self.closing {
+                    // Asked a second time: leave now.
+                    video2x_core::exit::terminate(2);
+                }
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.closing = true;
+                job.stop();
+            }
+        }
+
+        if self.job.as_ref().is_some_and(Job::is_finished) {
+            let outcome = self.job.take().map(Job::finish);
+            match &outcome {
+                Some(Outcome::Done { output, .. }) => log::info!("Done: {}", output.display()),
+                Some(Outcome::Stopped { .. }) => log::warn!("Stopped by the user."),
+                Some(Outcome::Failed(e)) => log::error!("{e}"),
+                None => {}
+            }
+            self.outcome = outcome;
+            if self.closing {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+        }
+        if self.running() {
+            ctx.request_repaint_after(Duration::from_millis(200));
+        }
+
+        egui::TopBottomPanel::bottom("log").resizable(true).show_animated(ctx, self.show_log, |ui| self.log_panel(ui));
+        egui::CentralPanel::default().show(ctx, |ui| {
+            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| self.main_panel(ui, ctx));
+        });
+    }
+}
+
+impl App {
+    fn main_panel(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let running = self.running();
+        ui.add_enabled_ui(!running, |ui| {
+            egui::Grid::new("form").num_columns(2).spacing([12.0, 10.0]).min_col_width(90.0).show(ui, |ui| {
+                self.files_rows(ui);
+                self.mode_rows(ui);
+                self.size_row(ui);
+                self.encoder_row(ui);
+                self.device_row(ui);
+            });
+        });
+
+        ui.add_space(14.0);
+        self.controls(ui, ctx);
+        ui.add_space(8.0);
+        self.status(ui);
+    }
+
+    fn files_rows(&mut self, ui: &mut egui::Ui) {
+        ui.label("Input");
+        ui.horizontal(|ui| {
+            let width = (ui.available_width() - 90.0).max(120.0);
+            let edit = egui::TextEdit::singleline(&mut self.settings.input)
+                .hint_text("Choose a video, or drop one on this window")
+                .desired_width(width);
+            if ui.add(edit).changed() {
+                self.input_changed();
+            }
+            if ui.button("Browse…").clicked() {
+                if let Some(path) = rfd::FileDialog::new().add_filter("Video", VIDEO_EXTENSIONS).pick_file() {
+                    self.set_input(&path);
+                }
+            }
+        });
+        ui.end_row();
+
+        ui.label("");
+        match (&self.source, &self.source_error) {
+            (Some(s), _) => {
+                let mut text = format!("{} × {}", s.width, s.height);
+                if s.fps > 0.0 {
+                    text.push_str(&format!("  ·  {:.3} fps", s.fps).replace(".000", ""));
+                }
+                if s.frames > 0 && s.fps > 0.0 {
+                    text.push_str(&format!("  ·  {}", hms((s.frames as f64 / s.fps).round() as u64)));
+                }
+                if s.bits > 8 {
+                    text.push_str(&format!("  ·  {}-bit", s.bits));
+                }
+                ui.weak(text);
+            }
+            (None, Some(e)) => {
+                ui.colored_label(ui.visuals().error_fg_color, e);
+            }
+            (None, None) => {
+                ui.weak("No video chosen yet.");
+            }
+        }
+        ui.end_row();
+
+        ui.label("Save as");
+        ui.horizontal(|ui| {
+            let width = (ui.available_width() - 90.0).max(120.0);
+            let edit = egui::TextEdit::singleline(&mut self.settings.output).desired_width(width);
+            if ui.add(edit).changed() {
+                self.output_follows = self.settings.output.trim().is_empty();
+                self.overwrite_pending = None;
+            }
+            if ui.button("Browse…").clicked() {
+                let current = PathBuf::from(self.settings.output.trim());
+                let mut dialog =
+                    rfd::FileDialog::new().add_filter("Matroska video", &["mkv"]).add_filter("MP4 video", &["mp4"]);
+                if let Some(name) = current.file_name() {
+                    dialog = dialog.set_file_name(name.to_string_lossy());
+                }
+                if let Some(dir) = current.parent().filter(|d| d.is_dir()) {
+                    dialog = dialog.set_directory(dir);
+                }
+                if let Some(path) = dialog.save_file() {
+                    self.settings.output = path.to_string_lossy().into_owned();
+                    self.output_follows = false;
+                    self.overwrite_pending = None;
+                }
+            }
+        });
+        ui.end_row();
+    }
+
+    fn mode_rows(&mut self, ui: &mut egui::Ui) {
+        ui.label("What to do");
+        let before = self.settings.mode;
+        egui::ComboBox::from_id_salt("mode").width(420.0).selected_text(self.settings.mode.label()).show_ui(ui, |ui| {
+            for mode in Mode::ALL {
+                ui.selectable_value(&mut self.settings.mode, mode, mode.label());
+            }
+        });
+        if self.settings.mode != before {
+            self.settings.normalize();
+            self.refresh_output();
+            self.problem = None;
+        }
+        ui.end_row();
+
+        ui.label("");
+        ui.vertical(|ui| {
+            ui.set_max_width(520.0);
+            ui.weak(self.settings.mode.hint());
+            if self.settings.mode.needs_onnx_runtime() {
+                if let Some(problem) = onnx_problem(self.settings.mode) {
+                    ui.colored_label(ui.visuals().warn_fg_color, problem);
+                }
+            }
+        });
+        ui.end_row();
+
+        if self.settings.mode == Mode::Onnx {
+            ui.label("Model");
+            ui.horizontal(|ui| {
+                let width = (ui.available_width() - 90.0).max(120.0);
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.settings.onnx_model)
+                        .hint_text("An .onnx file")
+                        .desired_width(width),
+                );
+                if ui.button("Browse…").clicked() {
+                    if let Some(path) = rfd::FileDialog::new().add_filter("ONNX model", &["onnx"]).pick_file() {
+                        self.settings.onnx_model = path.to_string_lossy().into_owned();
+                    }
+                }
+            });
+            ui.end_row();
+        }
+    }
+
+    fn size_row(&mut self, ui: &mut egui::Ui) {
+        let before = (self.settings.size_mode, self.settings.factor, self.settings.height, self.settings.multiplier);
+        if self.settings.mode.is_interpolation() {
+            ui.label("Frame rate");
+            ui.horizontal(|ui| {
+                for m in [2u32, 3, 4] {
+                    ui.selectable_value(&mut self.settings.multiplier, m, format!("{m}×"));
+                }
+                if let Some(s) = self.source.filter(|s| s.fps > 0.0) {
+                    ui.weak(format!("{:.2} to {:.2} fps", s.fps, s.fps * f64::from(self.settings.multiplier)));
+                }
+            });
+        } else {
+            ui.label("Size");
+            ui.horizontal(|ui| {
+                ui.radio_value(&mut self.settings.size_mode, SizeMode::Height, "Height");
+                ui.add_enabled_ui(self.settings.size_mode == SizeMode::Height, |ui| {
+                    egui::ComboBox::from_id_salt("height")
+                        .width(70.0)
+                        .selected_text(format!("{}p", self.settings.height))
+                        .show_ui(ui, |ui| {
+                            for h in HEIGHT_PRESETS {
+                                ui.selectable_value(&mut self.settings.height, h, format!("{h}p"));
+                            }
+                        });
+                    ui.add(egui::DragValue::new(&mut self.settings.height).range(64..=8640).suffix(" px"));
+                });
+                ui.add_space(12.0);
+                let factors = self.settings.mode.factors();
+                let by_model = factors.is_empty();
+                ui.radio_value(
+                    &mut self.settings.size_mode,
+                    SizeMode::Factor,
+                    if by_model { "As the model gives it" } else { "Scale" },
+                );
+                ui.add_enabled_ui(self.settings.size_mode == SizeMode::Factor, |ui| {
+                    for f in factors {
+                        ui.selectable_value(&mut self.settings.factor, *f, format!("{f}×"));
+                    }
+                });
+                if let Some((w, h)) = self.output_size() {
+                    ui.add_space(12.0);
+                    ui.weak(format!("Output {w} × {h}"));
+                }
+            });
+        }
+        ui.end_row();
+        if before != (self.settings.size_mode, self.settings.factor, self.settings.height, self.settings.multiplier) {
+            self.refresh_output();
+        }
+    }
+
+    fn encoder_row(&mut self, ui: &mut egui::Ui) {
+        ui.label("Encoder");
+        ui.horizontal(|ui| {
+            let before = self.settings.codec;
+            egui::ComboBox::from_id_salt("codec").width(230.0).selected_text(self.settings.codec.label()).show_ui(ui, |ui| {
+                for codec in &self.codecs {
+                    ui.selectable_value(&mut self.settings.codec, *codec, codec.label());
+                }
+            });
+            if self.settings.codec != before {
+                self.settings.quality = self.settings.codec.default_quality();
+                self.settings.normalize();
+            }
+            ui.add_space(12.0);
+            ui.label("Quality");
+            ui.add(egui::DragValue::new(&mut self.settings.quality).range(0..=self.settings.codec.max_quality()))
+                .on_hover_text("Lower is better and bigger. 17 to 18 is visually lossless for most material.");
+            ui.add_space(12.0);
+            ui.add_enabled(self.settings.codec.supports_ten_bit(), egui::Checkbox::new(&mut self.settings.ten_bit, "10-bit"))
+                .on_hover_text("Smoother gradients. Sources that already have more than 8 bits keep them with HEVC and AV1 either way.");
+        });
+        ui.end_row();
+    }
+
+    fn device_row(&mut self, ui: &mut egui::Ui) {
+        if self.devices.len() < 2 {
+            return;
+        }
+        ui.label("GPU");
+        let current = self
+            .devices
+            .iter()
+            .find(|(i, _)| *i == self.settings.device)
+            .map(|(i, name)| format!("{i}: {name}"))
+            .unwrap_or_else(|| self.settings.device.to_string());
+        egui::ComboBox::from_id_salt("device").width(420.0).selected_text(current).show_ui(ui, |ui| {
+            for (index, name) in &self.devices {
+                ui.selectable_value(&mut self.settings.device, *index, format!("{index}: {name}"));
+            }
+        });
+        ui.end_row();
+    }
+
+    fn controls(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        ui.horizontal(|ui| {
+            let big = egui::vec2(110.0, 32.0);
+            if let Some(job) = &mut self.job {
+                let stopping = job.is_stopping();
+                let pause = if job.is_paused() { "Resume" } else { "Pause" };
+                if ui.add_enabled(!stopping, egui::Button::new(pause).min_size(big)).clicked() {
+                    job.toggle_pause();
+                }
+                let stop = if stopping { "Stopping…" } else { "Stop" };
+                if ui.add_enabled(!stopping, egui::Button::new(stop).min_size(big)).clicked() {
+                    job.stop();
+                }
+            } else {
+                let label = if self.overwrite_pending.is_some() { "Overwrite" } else { "Start" };
+                if ui.add(egui::Button::new(egui::RichText::new(label).strong()).min_size(big)).clicked() {
+                    self.start(ctx);
+                }
+                if self.overwrite_pending.is_some() && ui.add(egui::Button::new("Cancel").min_size(big)).clicked() {
+                    self.overwrite_pending = None;
+                }
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.toggle_value(&mut self.show_log, "Log");
+            });
+        });
+    }
+
+    fn status(&mut self, ui: &mut egui::Ui) {
+        if let Some(job) = &self.job {
+            let progress = job.progress();
+            let bar = match progress.fraction() {
+                Some(f) => egui::ProgressBar::new(f).show_percentage(),
+                None => egui::ProgressBar::new(0.0).animate(true),
+            };
+            ui.add(bar.desired_height(22.0));
+            let mut text = progress.text();
+            if job.is_stopping() {
+                text = format!("Stopping after the frames in progress…  {text}");
+            } else if job.is_paused() {
+                text = format!("Paused.  {text}");
+            } else if progress.processed == 0 {
+                text = format!("Loading the model…  {}", hms(progress.elapsed.as_secs()));
+            }
+            ui.label(text);
+            return;
+        }
+        if let Some(path) = &self.overwrite_pending {
+            ui.colored_label(
+                ui.visuals().warn_fg_color,
+                format!("{} already exists. Press Overwrite to replace it.", path.display()),
+            );
+            return;
+        }
+        if let Some(problem) = &self.problem {
+            ui.colored_label(ui.visuals().error_fg_color, problem);
+            return;
+        }
+        match self.outcome.clone() {
+            Some(Outcome::Done { progress, output }) => {
+                ui.add(egui::ProgressBar::new(1.0).show_percentage().desired_height(22.0));
+                ui.horizontal(|ui| {
+                    ui.label(format!(
+                        "Done: {} frames in {} ({:.2} fps).",
+                        progress.processed,
+                        hms(progress.elapsed.as_secs()),
+                        progress.fps()
+                    ));
+                    if ui.button("Show in folder").clicked() {
+                        reveal(&output);
+                    }
+                });
+                ui.weak(output.display().to_string());
+            }
+            Some(Outcome::Stopped { progress, output }) => {
+                ui.horizontal(|ui| {
+                    ui.label(format!(
+                        "Stopped after {} frames. The part that was written plays normally.",
+                        progress.processed
+                    ));
+                    if ui.button("Show in folder").clicked() {
+                        reveal(&output);
+                    }
+                });
+            }
+            Some(Outcome::Failed(error)) => {
+                ui.colored_label(ui.visuals().error_fg_color, format!("Failed: {error}"));
+                if !self.show_log && ui.link("Show the log").clicked() {
+                    self.show_log = true;
+                }
+            }
+            None => {}
+        }
+    }
+
+    fn log_panel(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.strong("Log");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.small_button("Clear").clicked() {
+                    logbuf::clear();
+                }
+                if ui.small_button("Copy").clicked() {
+                    ui.ctx().copy_text(logbuf::as_text());
+                }
+            });
+        });
+        ui.separator();
+        egui::ScrollArea::vertical().auto_shrink([false, false]).min_scrolled_height(140.0).stick_to_bottom(true).show(
+            ui,
+            |ui| {
+                logbuf::with_lines(|lines| {
+                    for (level, text) in lines {
+                        let color = match level {
+                            log::Level::Error => ui.visuals().error_fg_color,
+                            log::Level::Warn => ui.visuals().warn_fg_color,
+                            log::Level::Info => ui.visuals().text_color(),
+                            _ => ui.visuals().weak_text_color(),
+                        };
+                        ui.label(egui::RichText::new(text).monospace().color(color));
+                    }
+                });
+            },
+        );
+    }
+}
