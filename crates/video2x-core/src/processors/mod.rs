@@ -126,10 +126,18 @@ pub fn output_dimensions(
     in_height: i32,
     scale: Option<u32>,
 ) -> Result<(i32, i32)> {
+    // The missing side of a one-sided size keeps the shape of the source,
+    // rounded to an even number (most pixel formats need that).
+    let follow = |given: u32, source_given: i32, source_other: i32| -> i64 {
+        let exact = i64::from(given) * i64::from(source_other) * 2 / i64::from(source_given.max(1));
+        (((exact + 2) / 4) * 2).max(2)
+    };
     let (w, h) = match (cfg.width, cfg.height, scale) {
         (Some(w), Some(h), _) => (i64::from(w), i64::from(h)),
-        (_, _, Some(s)) => (i64::from(in_width) * i64::from(s), i64::from(in_height) * i64::from(s)),
-        _ => return Err(Error::Config(format!("Output width and height must be set for {}.", cfg.processor.name()))),
+        (Some(w), None, _) => (i64::from(w), follow(w, in_width, in_height)),
+        (None, Some(h), _) => (follow(h, in_height, in_width), i64::from(h)),
+        (None, None, Some(s)) => (i64::from(in_width) * i64::from(s), i64::from(in_height) * i64::from(s)),
+        _ => return Err(Error::Config(format!("An output size must be set for {}.", cfg.processor.name()))),
     };
     if w <= 0 || h <= 0 || w > 65_535 || h > 65_535 {
         return Err(Error::Config(format!("Invalid output dimensions {w}x{h}")));
@@ -208,5 +216,15 @@ mod tests {
         assert!(output_dimensions(&cfg, 40_000, 1080, Some(2)).is_err());
         // Without a model scale an explicit size is required.
         assert!(output_dimensions(&cfg, 1920, 1080, None).is_err());
+        // One side is enough; the other keeps the source's shape, as an even number.
+        cfg.height = Some(1080);
+        assert_eq!(output_dimensions(&cfg, 854, 480, None).unwrap(), (1922, 1080));
+        assert_eq!(output_dimensions(&cfg, 640, 480, Some(4)).unwrap(), (1440, 1080));
+        cfg.height = None;
+        cfg.width = Some(1920);
+        assert_eq!(output_dimensions(&cfg, 1280, 720, None).unwrap(), (1920, 1080));
+        assert_eq!(output_dimensions(&cfg, 720, 576, None).unwrap(), (1920, 1536));
+        cfg.width = Some(1);
+        assert_eq!(output_dimensions(&cfg, 1920, 1080, None).unwrap(), (1, 2));
     }
 }

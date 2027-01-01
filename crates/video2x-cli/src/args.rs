@@ -199,7 +199,7 @@ pub struct Cli {
     pub extra_encoder_option: Vec<String>,
 
     // ---- upscaling ----
-    /// Output width
+    /// Output width (with only one of -w and -h, the other keeps the source's shape)
     #[arg(short = 'w', long, value_parser = clap::value_parser!(u32).range(1..), help_heading = "Upscaling options")]
     pub width: Option<u32>,
 
@@ -359,9 +359,9 @@ impl Cli {
                 scale: self.scaling_factor,
             },
             ProcessorArg::Seedvr2 => {
-                if self.width.is_none() && self.scaling_factor.is_none() {
+                if self.width.is_none() && self.height.is_none() && self.scaling_factor.is_none() {
                     return Err(Error::Config(
-                        "SeedVR2 needs an output size (-w and -h) or a scaling factor (-s).".into(),
+                        "SeedVR2 needs an output size (-w and/or -h) or a scaling factor (-s).".into(),
                     ));
                 }
                 Processor::SeedVr2 {

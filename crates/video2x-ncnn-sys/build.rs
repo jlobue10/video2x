@@ -23,11 +23,17 @@ fn main() {
         .unwrap_or_else(|| manifest_dir.join("..").join("..").join("third_party"));
     let system_ncnn = env::var("VIDEO2X_SYSTEM_NCNN").map(|v| v == "1").unwrap_or(false);
 
-    if !third_party.join("librife_ncnn_vulkan").join("src").join("rife.cpp").exists() {
-        panic!(
-            "model wrapper sources are missing under {}; run `git submodule update --init --recursive`",
-            third_party.display()
-        );
+    for (module, source) in [
+        ("librealesrgan_ncnn_vulkan", "realesrgan.cpp"),
+        ("librealcugan_ncnn_vulkan", "realcugan.cpp"),
+        ("librife_ncnn_vulkan", "rife.cpp"),
+    ] {
+        if !third_party.join(module).join("src").join(source).exists() {
+            panic!(
+                "the sources of {module} are missing under {}; run `git submodule update --init --recursive`",
+                third_party.display()
+            );
+        }
     }
     if !system_ncnn && !third_party.join("ncnn").join("glslang").join("CMakeLists.txt").exists() {
         panic!(

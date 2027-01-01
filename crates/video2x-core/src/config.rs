@@ -168,9 +168,11 @@ impl Processor {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ProcessorConfig {
     pub processor: Processor,
-    /// Output width. Required for libplacebo; optional final resize for the AI upscalers.
+    /// Output width. libplacebo needs a width or a height; for the AI upscalers
+    /// it is an optional final resize. When only one of the two is given, the
+    /// other follows the shape of the source.
     pub width: Option<u32>,
-    /// Output height. Required for libplacebo; optional final resize for the AI upscalers.
+    /// Output height; see `width`.
     pub height: Option<u32>,
     /// Vulkan device (GPU) index.
     pub device_index: u32,
@@ -184,10 +186,8 @@ impl ProcessorConfig {
     /// Check everything that can be checked without touching files or the GPU.
     pub fn validate(&self) -> Result<()> {
         let bad = |msg: String| Err(Error::Config(msg));
-        match (self.width, self.height) {
-            (Some(0), _) | (_, Some(0)) => return bad("Output width and height must be at least 1.".into()),
-            (Some(_), None) | (None, Some(_)) => return bad("Output width and height must be given together.".into()),
-            _ => {}
+        if self.width == Some(0) || self.height == Some(0) {
+            return bad("Output width and height must be at least 1.".into());
         }
         if let Some(t) = self.tile_size {
             if t != 0 && t < 32 {
@@ -199,8 +199,8 @@ impl ProcessorConfig {
                 if shader.is_empty() {
                     return bad("Shader name/path must be set for libplacebo.".into());
                 }
-                if self.width.is_none() {
-                    return bad("Output width and height must be set for libplacebo.".into());
+                if self.width.is_none() && self.height.is_none() {
+                    return bad("An output width or height must be set for libplacebo.".into());
                 }
             }
             Processor::RealEsrgan { model, scale, noise_level, .. } => {
@@ -253,7 +253,7 @@ impl ProcessorConfig {
                 if *threads < 1 {
                     return bad("Number of threads must be at least 1 for RIFE.".into());
                 }
-                if self.width.is_some() {
+                if self.width.is_some() || self.height.is_some() {
                     return bad("Output width and height are not supported for RIFE.".into());
                 }
             }
@@ -511,9 +511,11 @@ mod tests {
         assert!(cfg(lp.clone()).validate().is_err());
         let mut c = cfg(lp);
         c.width = Some(3840);
-        assert!(c.validate().is_err(), "width without height");
+        assert!(c.validate().is_ok(), "the height follows the source");
         c.height = Some(2160);
         assert!(c.validate().is_ok());
+        c.height = Some(0);
+        assert!(c.validate().is_err());
 
         let rife = Processor::Rife {
             model: "rife-v4.26".into(),
