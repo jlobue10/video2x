@@ -308,12 +308,12 @@ impl Encoder {
 
             // Map the other streams.
             let nb_streams = (*ifmt_ctx).nb_streams as usize;
-            enc.stream_map = vec![None; nb_streams];
+            let mut stream_map = vec![None; nb_streams];
             enc.in_time_bases = (0..nb_streams).map(|i| (*(*(*ifmt_ctx).streams.add(i))).time_base).collect();
             let oformat = (*ofmt_ctx).oformat;
             let is_matroska = CStr::from_ptr((*oformat).name).to_string_lossy().contains("matroska");
 
-            for i in 0..nb_streams {
+            for (i, mapped) in stream_map.iter_mut().enumerate() {
                 if i == info.stream_index {
                     continue;
                 }
@@ -352,8 +352,9 @@ impl Encoder {
                 (*out_stream).disposition = (*in_stream).disposition;
                 (*out_stream).time_base = (*in_stream).time_base;
                 log::debug!("Copying {kind} stream: {i} (in) -> {} (out)", (*out_stream).index);
-                enc.stream_map[i] = Some((*out_stream).index);
+                *mapped = Some((*out_stream).index);
             }
+            enc.stream_map = stream_map;
 
             if ((*oformat).flags & sys::AVFMT_NOFILE as c_int) == 0 {
                 ff::check(

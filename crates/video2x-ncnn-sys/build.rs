@@ -11,6 +11,14 @@ fn have_ninja() -> bool {
     Command::new("ninja").arg("--version").output().map(|o| o.status.success()).unwrap_or(false)
 }
 
+/// The folder cargo puts the finished programs in (`target/release`), found
+/// from this build script's `OUT_DIR`: the parent of the `build` folder above
+/// it. Cargo has used both `build/<package>-<hash>/out` and
+/// `build/<package>/<hash>/out`, so the depth is not fixed.
+fn profile_dir(out_dir: &Path) -> Option<&Path> {
+    out_dir.ancestors().skip(1).find(|dir| dir.file_name().is_some_and(|name| name == "build"))?.parent()
+}
+
 fn main() {
     println!("cargo:rerun-if-changed=native/CMakeLists.txt");
     println!("cargo:rerun-if-changed=native/shim.cpp");
@@ -59,10 +67,10 @@ fn main() {
     println!("cargo:rustc-link-lib=dylib=video2x_ncnn");
     println!("cargo:libdir={}", out.display());
 
-    // Put the runtime library beside the binaries cargo produces, so `cargo run`
-    // and `cargo test` find it without touching PATH / LD_LIBRARY_PATH.
+    // Put the runtime library beside the binaries cargo produces, so the
+    // programs find it without touching PATH / LD_LIBRARY_PATH.
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
-    if let Some(profile_dir) = out_dir.ancestors().nth(3) {
+    if let Some(profile_dir) = profile_dir(&out_dir) {
         for name in ["libvideo2x_ncnn.dll", "video2x_ncnn.dll", "libvideo2x_ncnn.so", "libvideo2x_ncnn.dylib"] {
             let src = out.join(name);
             if src.exists() {
