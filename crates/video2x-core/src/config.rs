@@ -178,8 +178,29 @@ pub struct ProcessorConfig {
     pub device_index: u32,
     /// Tile size override; `None` picks one (from free VRAM where it can be read).
     pub tile_size: Option<u32>,
+    /// SeedVR2 only: the model restores at no more than this height, and a
+    /// larger output is reached by enlarging its result. `None` restores at
+    /// the output size. The time a run takes follows the restored area.
+    pub restore_height: Option<u32>,
     /// ONNX Runtime settings (ONNX and SeedVR2 processors).
     pub onnx: OnnxRuntimeConfig,
+}
+
+/// The smallest height SeedVR2 restores at.
+pub const SEEDVR2_MIN_SIDE: u32 = 64;
+
+/// The size SeedVR2 restores at for an output of `out_w` x `out_h`: the
+/// output size, or the same shape at `restore_height` when the output is
+/// taller than that. Sides are even.
+pub fn seedvr2_restore_size(out_w: u32, out_h: u32, restore_height: Option<u32>) -> (u32, u32) {
+    let Some(cap) = restore_height else { return (out_w, out_h) };
+    let height = (cap.max(SEEDVR2_MIN_SIDE) / 2) * 2;
+    if out_h <= height || out_h == 0 {
+        return (out_w, out_h);
+    }
+    let exact = u64::from(out_w) * u64::from(height) * 2 / u64::from(out_h);
+    let width = (((exact + 2) / 4) * 2).max(u64::from(SEEDVR2_MIN_SIDE)) as u32;
+    (width.min(out_w), height)
 }
 
 impl ProcessorConfig {
@@ -192,6 +213,14 @@ impl ProcessorConfig {
         if let Some(t) = self.tile_size {
             if t != 0 && t < 32 {
                 return bad("Tile size must be 0 (no tiling) or at least 32.".into());
+            }
+        }
+        if let Some(h) = self.restore_height {
+            if !matches!(self.processor, Processor::SeedVr2 { .. }) {
+                return bad("A restore height can only be set for SeedVR2.".into());
+            }
+            if h < SEEDVR2_MIN_SIDE {
+                return bad(format!("The SeedVR2 restore height must be at least {SEEDVR2_MIN_SIDE}."));
             }
         }
         match &self.processor {
@@ -443,8 +472,50 @@ mod tests {
             height: None,
             device_index: 0,
             tile_size: None,
+            restore_height: None,
             onnx: Default::default(),
         }
+    }
+
+    fn seedvr2() -> Processor {
+        Processor::SeedVr2 {
+            model: SEEDVR2_DEFAULT_MODEL.into(),
+            scale: 1,
+            seed: 666,
+            clip_frames: SEEDVR2_DEFAULT_CLIP,
+            clip_overlap: SEEDVR2_DEFAULT_OVERLAP,
+            color_fix: ColorFix::Wavelet,
+        }
+    }
+
+    #[test]
+    fn seedvr2_restores_at_the_output_size_or_the_given_height() {
+        // No height given, or an output that is not taller: the output size.
+        assert_eq!(seedvr2_restore_size(2880, 2160, None), (2880, 2160));
+        assert_eq!(seedvr2_restore_size(1440, 1080, Some(1080)), (1440, 1080));
+        assert_eq!(seedvr2_restore_size(960, 720, Some(1080)), (960, 720));
+        // A taller output keeps its shape at the given height, with even sides.
+        assert_eq!(seedvr2_restore_size(2880, 2160, Some(1080)), (1440, 1080));
+        assert_eq!(seedvr2_restore_size(3840, 2160, Some(1080)), (1920, 1080));
+        assert_eq!(seedvr2_restore_size(3840, 2160, Some(720)), (1280, 720));
+        assert_eq!(seedvr2_restore_size(3840, 1606, Some(1081)), (2582, 1080));
+        // A very tall, narrow output does not go under the smallest side.
+        assert_eq!(seedvr2_restore_size(100, 4000, Some(64)), (64, 64));
+    }
+
+    #[test]
+    fn a_restore_height_is_for_seedvr2_only() {
+        let mut c = cfg(seedvr2());
+        c.height = Some(2160);
+        c.restore_height = Some(1080);
+        assert!(c.validate().is_ok());
+        c.restore_height = Some(32);
+        assert!(c.validate().is_err());
+        let mut c =
+            cfg(Processor::RealEsrgan { model: "realesrgan-plus".into(), scale: 4, noise_level: -1, tta: false });
+        assert!(c.validate().is_ok());
+        c.restore_height = Some(1080);
+        assert!(c.validate().is_err());
     }
 
     #[test]

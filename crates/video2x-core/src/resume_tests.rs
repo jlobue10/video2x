@@ -198,6 +198,7 @@ impl Bench {
             height: None,
             device_index: 0,
             tile_size: None,
+            restore_height: None,
             onnx: OnnxRuntimeConfig::default(),
         };
         let enc_cfg = EncoderConfig {

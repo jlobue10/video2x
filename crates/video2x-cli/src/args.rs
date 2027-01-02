@@ -328,6 +328,11 @@ pub struct Cli {
     /// How output colours are matched to the source
     #[arg(long, value_enum, default_value = "wavelet", help_heading = "SeedVR2 options")]
     pub seedvr2_color_fix: ColorFixArg,
+
+    /// Restore at no more than this height and enlarge the result to the output size. The time
+    /// follows the restored area: -h 2160 with 1080 here is about four times as fast
+    #[arg(long, value_name = "PIXELS", help_heading = "SeedVR2 options")]
+    pub seedvr2_restore_height: Option<u32>,
 }
 
 impl Cli {
@@ -406,6 +411,7 @@ impl Cli {
             height: self.height,
             device_index: self.device,
             tile_size: self.tile_size,
+            restore_height: self.seedvr2_restore_height,
             onnx: OnnxRuntimeConfig {
                 library: self.onnxruntime.clone(),
                 provider: match self.onnx_provider {
@@ -538,6 +544,19 @@ mod tests {
         assert!(cli.processor_config().is_err());
         let cli = parse(&["-i", "a", "-o", "b", "-p", "rife", "-m", "2", "-e", "bad"]).unwrap();
         assert!(cli.encoder_config().is_err());
+    }
+
+    #[test]
+    fn seedvr2_restore_height() {
+        let base = ["-i", "a", "-o", "b", "-p", "seedvr2", "-h", "2160"];
+        let cfg = parse(&base).unwrap().processor_config().unwrap();
+        assert_eq!((cfg.height, cfg.restore_height), (Some(2160), None));
+        let with = |more: &[&str]| parse(&[&base[..], more].concat()).unwrap().processor_config();
+        assert_eq!(with(&["--seedvr2-restore-height", "1080"]).unwrap().restore_height, Some(1080));
+        assert!(with(&["--seedvr2-restore-height", "32"]).is_err(), "too small");
+        // Only SeedVR2 restores at a size of its own.
+        let other = parse(&["-i", "a", "-o", "b", "-p", "realesrgan", "-s", "4", "--seedvr2-restore-height", "1080"]);
+        assert!(other.unwrap().processor_config().is_err());
     }
 
     #[test]

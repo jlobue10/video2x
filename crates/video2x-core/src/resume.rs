@@ -70,10 +70,20 @@ impl Identity {
         let modified =
             meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
         let mut settings = FNV_START;
-        let text = format!("{:?}|{:?}|{:?}|{:?}", proc_cfg.processor, proc_cfg.width, proc_cfg.height, enc_cfg);
-        fnv1a(&mut settings, text.as_bytes());
+        fnv1a(&mut settings, settings_text(proc_cfg, enc_cfg).as_bytes());
         Ok(Identity { input_size: meta.len(), input_modified: modified, settings })
     }
+}
+
+/// The settings that decide the picture, as the text a run is recognised by.
+/// A setting added later is only written when it is used, so that runs
+/// started before it existed can still be continued.
+fn settings_text(proc_cfg: &ProcessorConfig, enc_cfg: &EncoderConfig) -> String {
+    let mut text = format!("{:?}|{:?}|{:?}|{:?}", proc_cfg.processor, proc_cfg.width, proc_cfg.height, enc_cfg);
+    if let Some(height) = proc_cfg.restore_height {
+        text.push_str(&format!("|restore_height={height}"));
+    }
+    text
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -678,6 +688,38 @@ mod tests {
         assert!(cut_points(&[]).is_empty());
         // A repeated timestamp never sits on both sides of a cut.
         assert_eq!(cut_points(&[0, 1, 1, 2]), vec![1, 3, 4]);
+    }
+
+    #[test]
+    fn a_setting_added_later_leaves_earlier_runs_continuable() {
+        use crate::config::{ColorFix, OnnxRuntimeConfig, Processor};
+        let mut proc_cfg = ProcessorConfig {
+            processor: Processor::SeedVr2 {
+                model: "seedvr2-3b-fp16".into(),
+                scale: 2,
+                seed: 666,
+                clip_frames: 21,
+                clip_overlap: 4,
+                color_fix: ColorFix::Wavelet,
+            },
+            width: None,
+            height: Some(2160),
+            device_index: 0,
+            tile_size: None,
+            restore_height: None,
+            onnx: OnnxRuntimeConfig::default(),
+        };
+        let enc_cfg = EncoderConfig::default();
+        // What runs were recognised by before the restore height existed.
+        let before = format!("{:?}|{:?}|{:?}|{:?}", proc_cfg.processor, proc_cfg.width, proc_cfg.height, enc_cfg);
+        assert_eq!(settings_text(&proc_cfg, &enc_cfg), before);
+        assert!(before.starts_with("SeedVr2 { model: \"seedvr2-3b-fp16\", scale: 2, seed: 666, clip_frames: 21"));
+        // The restore height changes the picture, so it makes another run.
+        proc_cfg.restore_height = Some(1080);
+        let with_1080 = settings_text(&proc_cfg, &enc_cfg);
+        assert_ne!(with_1080, before);
+        proc_cfg.restore_height = Some(720);
+        assert_ne!(settings_text(&proc_cfg, &enc_cfg), with_1080);
     }
 
     #[test]

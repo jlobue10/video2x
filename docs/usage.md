@@ -12,7 +12,10 @@
    and continues where it ended when it is started again; the other modes
    keep working meanwhile. See [models.md](models.md).
 3. Pick the size: a height (the width keeps the source's shape) or a factor.
-   The resulting size is shown beside it.
+   The resulting size is shown beside it. With SeedVR2, **Restore** below it
+   can make large outputs several times faster: the model works at 1080p or
+   720p and the picture is enlarged from there. See
+   [models.md](models.md#large-outputs-restore-smaller-then-enlarge).
 4. Press Start. Pause, Resume and Stop work while it runs; a stopped file
    plays normally up to where it got.
 5. To go on with a video that was stopped, or cut off by a crash or a power

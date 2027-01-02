@@ -5,7 +5,9 @@
 //! from ONNX graphs through ONNX Runtime:
 //!
 //! 1. the frames are resized to the output size (the model restores, it does
-//!    not enlarge),
+//!    not enlarge), or to a smaller size of the same shape when a restore
+//!    height is set; the encoder stage then enlarges the result, which costs
+//!    next to nothing beside the model,
 //! 2. a causal 3D VAE encodes the clip to latents, tile by tile,
 //! 3. the diffusion transformer removes the degradation in a single step,
 //! 4. the VAE decodes the latents back to frames, tile by tile,
@@ -30,7 +32,7 @@ use ort::value::{DynValue, Tensor, ValueType};
 
 use super::onnx::{self, ort_err, rgb_planes_to_image, round_up, window_to_rgb_planes, ActiveProvider, SessionTuning};
 use super::{gpumem, Cancel, ImageFilter};
-use crate::config::{ColorFix, OnnxProvider, Processor, ProcessorConfig};
+use crate::config::{seedvr2_restore_size, ColorFix, OnnxProvider, Processor, ProcessorConfig};
 use crate::convert::{Depth, Image, Resizer};
 use crate::error::{Error, Result};
 use crate::resources::find_resource;
@@ -704,6 +706,10 @@ pub struct SeedVr2 {
     clips: Clips,
     depth: Depth,
     runs_on: String,
+    /// The size of the finished video. It is larger than the size the model
+    /// restores at when a restore height is set; the encoder stage enlarges
+    /// the frames then.
+    final_size: (usize, usize),
 }
 
 /// What a loaded model runs on, in words for the user.
@@ -716,13 +722,18 @@ fn runs_on_text(provider: ActiveProvider, tensorrt: bool) -> String {
 }
 
 impl SeedVr2 {
-    pub fn new(cfg: &ProcessorConfig, out_w: usize, out_h: usize) -> Result<Self> {
+    /// `final_w` x `final_h` is the size of the finished video. The frames
+    /// this filter returns have that size, or the smaller one the
+    /// configuration's restore height gives.
+    pub fn new(cfg: &ProcessorConfig, final_w: usize, final_h: usize) -> Result<Self> {
         let Processor::SeedVr2 { model, seed, clip_frames, clip_overlap, color_fix, .. } = &cfg.processor else {
             return Err(Error::Config("Internal error: not a SeedVR2 configuration".into()));
         };
-        if out_w < 64 || out_h < 64 {
-            return Err(Error::Config(format!("SeedVR2 needs an output of at least 64x64 (got {out_w}x{out_h}).")));
+        if final_w < 64 || final_h < 64 {
+            return Err(Error::Config(format!("SeedVR2 needs an output of at least 64x64 (got {final_w}x{final_h}).")));
         }
+        let (out_w, out_h) = seedvr2_restore_size(final_w as u32, final_h as u32, cfg.restore_height);
+        let (out_w, out_h) = (out_w as usize, out_h as usize);
         let dir = locate_model(model)?;
         let tile_px = match cfg.tile_size {
             Some(0) => 0,
@@ -751,6 +762,13 @@ impl SeedVr2 {
             clip_overlap,
             if tile_px == 0 { "no tiling".to_owned() } else { format!("{tile_px} px tiles") }
         );
+        if (out_w, out_h) != (final_w, final_h) {
+            log::info!(
+                "SeedVR2 restores at {out_w}x{out_h}; the result is enlarged to {final_w}x{final_h} (about {:.1} times \
+                 as fast as restoring at that size)",
+                (final_w * final_h) as f64 / (out_w * out_h) as f64
+            );
+        }
         if provider == ActiveProvider::Cpu {
             log::warn!("SeedVR2 is running on the CPU; expect minutes per frame");
         }
@@ -766,6 +784,7 @@ impl SeedVr2 {
             clips: Clips::new(*clip_frames as usize, *clip_overlap as usize),
             depth: Depth::Eight,
             runs_on: runs_on_text(provider, tensorrt),
+            final_size: (final_w, final_h),
         })
     }
 
@@ -1140,10 +1159,26 @@ impl ImageFilter for SeedVr2 {
 
     fn seed(&mut self, previous: Vec<Image>) {
         let g = self.engine.geometry;
-        let fits = |image: &Image| image.width() as usize == g.out_w && image.height() as usize == g.out_h;
-        if previous.iter().all(fits) {
-            self.clips.seed(previous.iter().map(|image| window_to_rgb_planes(image, 0, 0, g.out_w, g.out_h)).collect());
+        let mut planes = Vec::with_capacity(previous.len());
+        for image in &previous {
+            let size = (image.width() as usize, image.height() as usize);
+            let small;
+            let restored = if size == (g.out_w, g.out_h) {
+                image
+            } else if size == self.final_size {
+                // The earlier output was enlarged: bring it back to the size
+                // the clips are cross-faded at.
+                match self.engine.resizer.resize(image, g.out_w as u32, g.out_h as u32) {
+                    Ok(resized) => small = resized,
+                    Err(_) => return,
+                }
+                &small
+            } else {
+                return;
+            };
+            planes.push(window_to_rgb_planes(restored, 0, 0, g.out_w, g.out_h));
         }
+        self.clips.seed(planes);
     }
 
     fn scale(&self) -> u32 {

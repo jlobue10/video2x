@@ -155,7 +155,40 @@ or a factor (`-s 2`). Options:
 | `--seedvr2-overlap`     | 4         | Frames shared by neighbouring clips and cross-faded, so clip borders do not show.                   |
 | `--seedvr2-seed`        | 666       | Noise seed. The same seed gives the same output.                                                   |
 | `--seedvr2-color-fix`   | `wavelet` | Keeps the colours of the source; `none` turns it off.                                              |
+| `--seedvr2-restore-height` | none   | Restore at no more than this height and enlarge the result to the output size. See below.          |
 | `--tile-size`           | 256       | Tile size in pixels for the encoder and decoder. Smaller needs less memory; 0 turns tiling off (not with TensorRT). |
+
+### Large outputs: restore smaller, then enlarge
+
+The time SeedVR2 takes follows the number of pixels it restores: 2160p costs
+four times as much as 1080p. The GPU is busy the whole time, so no setting
+makes the same size much faster. What does help is to let the model work at a
+smaller size and enlarge its result the rest of the way, which costs next to
+nothing:
+
+```
+video2x -i input.mp4 -o output.mkv -p seedvr2 -h 2160 --seedvr2-restore-height 1080
+```
+
+In the window this is the **Restore** choice below the size. The output is
+2160p as before; SeedVR2 restores at 1080p and a Lanczos filter doubles that.
+The detail in the picture is that of the smaller size, so it suits sources
+far below the output size: a 480p video restored at 1080p has already been
+enlarged more than twice by the model. When the output is not taller than the
+given height, nothing changes.
+
+Measured on an RTX 5090 with TensorRT, 854x480 to 3844x2160:
+
+| Restored at          | Time per 21-frame clip | Speed         |
+| -------------------- | ---------------------- | ------------- |
+| 2160p (the default)  | 67 s                   | about 0.25 fps |
+| 1080p, then enlarged | 16 s                   | about 1.05 fps |
+| 720p, then enlarged  | 7.7 s                  | about 2.2 fps  |
+
+In that test the face restored at 1080p showed at least as much skin texture
+as the one restored at 2160p: the further the model has to enlarge, the
+softer its input and the less it adds. Compare a short piece of your own
+video before a long run.
 
 The model invents detail. That is the point, and also the risk: small text and
 faces far from the camera can come out different from the source. Check the

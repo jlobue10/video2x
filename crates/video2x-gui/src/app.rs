@@ -558,6 +558,7 @@ impl App {
                 self.files_rows(ui);
                 self.mode_rows(ui);
                 self.size_row(ui);
+                self.restore_rows(ui);
                 self.encoder_row(ui);
                 self.device_row(ui);
             });
@@ -784,6 +785,38 @@ impl App {
         ui.end_row();
         if before != (self.settings.size_mode, self.settings.factor, self.settings.height, self.settings.multiplier) {
             self.refresh_output();
+        }
+    }
+
+    /// SeedVR2: the size the model works at. Its time follows that size, so
+    /// a large output is reached much sooner by restoring smaller and
+    /// enlarging the result.
+    fn restore_rows(&mut self, ui: &mut egui::Ui) {
+        if self.settings.mode != Mode::SeedVr2 {
+            return;
+        }
+        ui.label("Restore");
+        let before = self.settings.restore_height;
+        egui::ComboBox::from_id_salt("restore")
+            .width(420.0)
+            .selected_text(job::restore_label(self.settings.restore_height))
+            .show_ui(ui, |ui| {
+                for choice in job::RESTORE_CHOICES {
+                    ui.selectable_value(&mut self.settings.restore_height, choice, job::restore_label(choice));
+                }
+            });
+        if self.settings.restore_height != before {
+            // Another picture: an answer to "overwrite or resume?" no longer holds.
+            self.overwrite_pending = None;
+        }
+        ui.end_row();
+
+        let note =
+            self.output_size().and_then(|(w, h)| job::restore_note(w as u32, h as u32, self.settings.restore_height));
+        if let Some(note) = note {
+            ui.label("");
+            ui.weak(note);
+            ui.end_row();
         }
     }
 

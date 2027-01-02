@@ -4,7 +4,8 @@
 use std::path::{Path, PathBuf};
 
 use video2x_core::config::{
-    ColorFix, OnnxRuntimeConfig, SEEDVR2_DEFAULT_CLIP, SEEDVR2_DEFAULT_MODEL, SEEDVR2_DEFAULT_OVERLAP,
+    seedvr2_restore_size, ColorFix, OnnxRuntimeConfig, SEEDVR2_DEFAULT_CLIP, SEEDVR2_DEFAULT_MODEL,
+    SEEDVR2_DEFAULT_OVERLAP,
 };
 use video2x_core::{EncoderConfig, Processor, ProcessorConfig};
 
@@ -101,6 +102,28 @@ pub enum SizeMode {
 }
 
 pub const HEIGHT_PRESETS: [u32; 5] = [720, 1080, 1440, 2160, 4320];
+
+/// The heights SeedVR2 can be told to restore at before the picture is
+/// enlarged to the output size; `None` restores at the output size.
+pub const RESTORE_CHOICES: [Option<u32>; 3] = [None, Some(1080), Some(720)];
+
+pub fn restore_label(choice: Option<u32>) -> String {
+    match choice {
+        None => "At the output size (slowest, most detail)".to_owned(),
+        Some(h) => format!("At {h}p, then enlarged (faster)"),
+    }
+}
+
+/// What a restore height does for an output of `out_w` x `out_h`, in words.
+pub fn restore_note(out_w: u32, out_h: u32, choice: Option<u32>) -> Option<String> {
+    choice?;
+    let (w, h) = seedvr2_restore_size(out_w, out_h, choice);
+    if (w, h) == (out_w, out_h) {
+        return Some("The output is not taller than that, so it is restored at its own size.".to_owned());
+    }
+    let gain = (f64::from(out_w) * f64::from(out_h)) / (f64::from(w) * f64::from(h));
+    Some(format!("SeedVR2 works at {w} × {h}, then the picture is enlarged: about {gain:.1} times as fast."))
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Codec {
@@ -200,6 +223,8 @@ pub struct Settings {
     pub height: u32,
     pub multiplier: u32,
     pub onnx_model: String,
+    /// SeedVR2: the height it restores at before the picture is enlarged.
+    pub restore_height: Option<u32>,
     pub codec: Codec,
     pub quality: u32,
     pub ten_bit: bool,
@@ -217,6 +242,7 @@ impl Default for Settings {
             height: 1080,
             multiplier: 2,
             onnx_model: String::new(),
+            restore_height: None,
             codec: Codec::H264,
             quality: Codec::H264.default_quality(),
             ten_bit: false,
@@ -330,6 +356,7 @@ impl Settings {
             height: out_height,
             device_index: self.device,
             tile_size: None,
+            restore_height: if self.mode == Mode::SeedVr2 { self.restore_height } else { None },
             onnx: OnnxRuntimeConfig::default(),
         };
         config.validate().map_err(|e| e.to_string())?;
@@ -378,6 +405,9 @@ impl Settings {
             Processor::SeedVr2 { scale, .. } => {
                 if cfg.height.is_none() {
                     args.extend(["-s".into(), scale.to_string()]);
+                }
+                if let Some(h) = cfg.restore_height {
+                    args.extend(["--seedvr2-restore-height".into(), h.to_string()]);
                 }
             }
             Processor::RealEsrgan { model, scale, .. } => {
@@ -518,6 +548,39 @@ mod tests {
         assert_eq!(s.factor, 4);
         s.size_mode = SizeMode::Factor;
         assert!(matches!(s.processor_config(None).unwrap().processor, Processor::RealEsrgan { scale: 4, .. }));
+    }
+
+    #[test]
+    fn the_restore_height_goes_to_seedvr2_only() {
+        let mut s = settings(Mode::SeedVr2);
+        s.input = "in.mp4".into();
+        s.height = 2160;
+        assert_eq!(s.processor_config(Some(&SD)).unwrap().restore_height, None);
+        assert!(!s.command_line(Some(&SD)).unwrap().contains("restore"));
+        s.restore_height = Some(1080);
+        assert_eq!(s.processor_config(Some(&SD)).unwrap().restore_height, Some(1080));
+        assert!(s.command_line(Some(&SD)).unwrap().contains("-p seedvr2 --seedvr2-restore-height 1080 -h 2160"));
+        // The choice stays when another mode is looked at, without reaching it.
+        s.mode = Mode::RealEsrganGeneral;
+        s.normalize();
+        assert_eq!(s.processor_config(Some(&SD)).unwrap().restore_height, None);
+        assert!(!s.command_line(Some(&SD)).unwrap().contains("restore"));
+    }
+
+    #[test]
+    fn what_a_restore_height_does_is_put_in_words() {
+        assert_eq!(restore_note(2880, 2160, None), None);
+        assert_eq!(
+            restore_note(2880, 2160, Some(1080)).unwrap(),
+            "SeedVR2 works at 1440 × 1080, then the picture is enlarged: about 4.0 times as fast."
+        );
+        assert_eq!(
+            restore_note(3840, 2160, Some(720)).unwrap(),
+            "SeedVR2 works at 1280 × 720, then the picture is enlarged: about 9.0 times as fast."
+        );
+        assert!(restore_note(1440, 1080, Some(1080)).unwrap().contains("restored at its own size"));
+        assert_eq!(restore_label(None), "At the output size (slowest, most detail)");
+        assert_eq!(restore_label(Some(720)), "At 720p, then enlarged (faster)");
     }
 
     #[test]
