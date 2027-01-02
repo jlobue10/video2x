@@ -74,7 +74,7 @@ C++ library; `video2x-gui` takes its place here.
 - Windows 10 or 11, or Linux with FFmpeg 8 or newer; 64-bit x86.
 - A GPU with Vulkan support for the ncnn and libplacebo processors.
 - For `seedvr2`: an NVIDIA GPU with about 20 GB of free video memory at the
-  default settings (24 GB for the faster TensorRT path), and a one-time
+  default settings (with or without the faster TensorRT path), and a one-time
   download of about 10 GB that the programs fetch themselves (see
   [docs/models.md](docs/models.md)).
 

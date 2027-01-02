@@ -253,6 +253,32 @@ fn register_provider(
     result.map_err(|e| e.to_string())
 }
 
+/// `y = Identity(x)` for one float, as an ONNX model (IR version 8, opset 13).
+const IDENTITY_MODEL: [u8; 66] = [
+    0x08, 0x08, 0x3a, 0x3a, 0x0a, 0x10, 0x0a, 0x01, 0x78, 0x12, 0x01, 0x79, 0x22, 0x08, 0x49, 0x64, 0x65, 0x6e, 0x74,
+    0x69, 0x74, 0x79, 0x12, 0x04, 0x70, 0x6f, 0x6f, 0x6c, 0x5a, 0x0f, 0x0a, 0x01, 0x78, 0x12, 0x0a, 0x0a, 0x08, 0x08,
+    0x01, 0x12, 0x04, 0x0a, 0x02, 0x08, 0x01, 0x62, 0x0f, 0x0a, 0x01, 0x79, 0x12, 0x0a, 0x0a, 0x08, 0x08, 0x01, 0x12,
+    0x04, 0x0a, 0x02, 0x08, 0x01, 0x42, 0x02, 0x10, 0x0d,
+];
+
+/// Open a CUDA session that computes nothing (`y = x` for one float). ONNX
+/// Runtime has device memory pools only as part of a session, and a pool
+/// gives unused memory back only at the end of a run of its session. This
+/// session is such a pool for tensors that several graphs share: a run of it
+/// costs one copied number and returns what was freed to the GPU.
+pub fn open_pool_session(rt: &OnnxRuntimeConfig, device: u32) -> Result<Session> {
+    let env = environment(rt)?;
+    let configure = |e| ort_err("Failed to configure the ONNX Runtime session", e);
+    let mut builder = Session::builder(env)
+        .map_err(|e| ort_err("Failed to create an ONNX Runtime session", e))?
+        .with_memory_pattern(false)
+        .map_err(configure)?;
+    let tuning = SessionTuning { lean_memory: true, ..SessionTuning::default() };
+    register_provider(&mut builder, ActiveProvider::Cuda, device, Path::new(""), &tuning)
+        .map_err(|e| Error::Processor(format!("Failed to open a CUDA memory pool: {e}")))?;
+    builder.commit_from_memory(&IDENTITY_MODEL).map_err(|e| ort_err("Failed to open a CUDA memory pool", e))
+}
+
 /// Open a model on the requested provider (or the best available one).
 pub fn open_session(
     rt: &OnnxRuntimeConfig,

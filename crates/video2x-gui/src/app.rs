@@ -1042,12 +1042,12 @@ mod tests {
         let note = seedvr2_note(Some(27 << 30), true).unwrap();
         assert!(!note.warn);
         assert_eq!(note.text, "NVIDIA TensorRT is installed and is used by itself: runs take the faster path.");
-        assert!(!seedvr2_note(Some(24 << 30), true).unwrap().warn);
+        assert!(!seedvr2_note(Some(19 << 30), true).unwrap().warn);
 
         // Other programs hold too much for TensorRT: say how much is free.
-        let note = seedvr2_note(Some((19 << 30) + (1 << 29)), true).unwrap();
+        let note = seedvr2_note(Some((18 << 30) + (1 << 29)), true).unwrap();
         assert!(note.warn);
-        assert!(note.text.contains("needs 24 GB of free video memory and 19.5 GB is free now"), "{}", note.text);
+        assert!(note.text.contains("needs 19 GB of free video memory and 18.5 GB is free now"), "{}", note.text);
         assert!(seedvr2_note(None, true).unwrap().warn);
 
         // Too little for the model at all, with or without TensorRT.

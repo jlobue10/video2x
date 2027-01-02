@@ -36,7 +36,7 @@ pub enum DownloadArg {
     Seedvr2,
     /// ONNX Runtime and the NVIDIA CUDA libraries, for the onnx processor (2.1 GB)
     Onnx,
-    /// NVIDIA TensorRT, which makes seedvr2 nearly twice as fast on GPUs with 24 GB or more (1.9 GB)
+    /// NVIDIA TensorRT, which makes seedvr2 nearly twice as fast (1.9 GB)
     Tensorrt,
 }
 

@@ -26,7 +26,7 @@ use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use ort::memory::{AllocationDevice, AllocatorType, MemoryInfo, MemoryType};
+use ort::memory::{AllocationDevice, Allocator, AllocatorType, MemoryInfo, MemoryType};
 use ort::session::{RunOptions, Session};
 use ort::value::{DynValue, Tensor, ValueType};
 
@@ -60,11 +60,19 @@ const TILE_OVERLAP: usize = 32;
 /// (1024 px, close to the 720p frames it was trained on), sharing 16 (128 px).
 const DIT_TILE: usize = 128;
 const DIT_OVERLAP: usize = 16;
-/// Free video memory the model needs at its default settings (measured at
-/// 1080p): on CUDA alone, and with the VAE compiled by TensorRT, whose
-/// engines keep their working memory while the transformer runs.
+/// Free video memory the model needs at its default settings: on CUDA alone,
+/// and with the VAE compiled by TensorRT, whose engines keep their working
+/// memory while the transformer runs (15.5 GiB measured at its peak, and
+/// room for what other programs take meanwhile).
 pub const CUDA_MEMORY: u64 = 17 << 30;
-pub const TENSORRT_MEMORY: u64 = 24 << 30;
+pub const TENSORRT_MEMORY: u64 = 19 << 30;
+/// The larger tile TensorRT engines are also made for, and the free video
+/// memory it takes (18.7 GiB measured at its peak). Tiles are squares of one
+/// size that overlap, so a frame is covered with more or less waste:
+/// 1440x1080 takes 35 tiles of 256 px or 12 of 384 px, a quarter fewer pixels
+/// for the VAE, while 3840x2160 is covered best by the small ones.
+const LARGE_TILE: usize = 384;
+const LARGE_TILE_MEMORY: u64 = 22 << 30;
 
 /// Number of frames the model sees for `frames` real ones: 4n + 1, at least 5.
 pub fn padded_frame_count(frames: usize) -> usize {
@@ -100,6 +108,75 @@ struct Graph {
     session: Session,
     /// Number of `new_mem*` outputs (0 for the transformer).
     memories: usize,
+    /// The sizes of the `new_mem*` outputs, when the graph fixes them all.
+    memory_shapes: Option<Vec<Vec<i64>>>,
+}
+
+/// What a causal VAE carries from one slice of a tile to the next: the tails
+/// of its causal convolutions, which stay on the device.
+enum Memories {
+    /// Allocated by the graph at every slice (graphs with free sizes).
+    PerSlice(Vec<DynValue>),
+    /// Two sets of a fixed size from the [`MemoryPool`], allocated once for
+    /// all tiles of a pass: each slice reads one set and writes the other.
+    Fixed { read: Vec<Tensor<f32>>, write: Vec<Tensor<f32>> },
+}
+
+/// Video memory for the VAE's fixed memories.
+///
+/// ONNX Runtime gives every session a device memory pool of its own that
+/// grows to the session's peak and keeps it. Memories that each slice
+/// allocates anew therefore cost each of the four TensorRT VAE graphs a pool
+/// as large as its peak: 5.4 GB together at 256 px tiles, for under 1 GB of
+/// memories in use at any time, and more than a 32 GB card has left at 384 px.
+/// This pool holds the memories of one pass and is emptied after it, so the
+/// encoder, the transformer and the decoder take turns with the same memory.
+struct MemoryPool {
+    // Dropped before the session it belongs to.
+    allocator: Allocator,
+    session: Session,
+    /// Run options that return the pool's unused memory to the GPU.
+    release: RunOptions,
+}
+
+impl MemoryPool {
+    fn open(cfg: &ProcessorConfig, device_memory: &MemoryInfo<'static>) -> Result<Self> {
+        let session = onnx::open_pool_session(&cfg.onnx, cfg.device_index)?;
+        let allocator = Allocator::new(&session, device_memory.clone()).map_err(err)?;
+        let mut release = RunOptions::new().map_err(err)?;
+        release.set("memory.enable_memory_arena_shrinkage", format!("gpu:{}", cfg.device_index)).map_err(err)?;
+        Ok(Self { allocator, session, release })
+    }
+
+    /// Return the memory of dropped tensors to the GPU.
+    fn release(&mut self) -> Result<()> {
+        let x = Tensor::from_array(([1usize], vec![0f32])).map_err(err)?;
+        self.session.run_with_options(ort::inputs!["x" => x], &self.release).map_err(err)?;
+        Ok(())
+    }
+}
+
+impl Memories {
+    /// Memories for the VAE graph pair that starts with `first`. They are
+    /// fixed sets from `io`'s memory pool when there is one and the graph
+    /// fixes their sizes.
+    fn new(io: &Io, first: &Graph) -> Result<Self> {
+        let (Some(shapes), Some(pool)) = (&first.memory_shapes, &io.memory_pool) else {
+            return Ok(Memories::PerSlice(Vec::new()));
+        };
+        let set = || -> Result<Vec<Tensor<f32>>> {
+            shapes.iter().map(|shape| Tensor::<f32>::new(&pool.allocator, shape.clone()).map_err(err)).collect()
+        };
+        Ok(Memories::Fixed { read: set()?, write: set()? })
+    }
+
+    /// A new tile starts: its first slice reads no memories, so the previous
+    /// tile's can go (the fixed sets are simply written over).
+    fn start_tile(&mut self) {
+        if let Memories::PerSlice(values) = self {
+            values.clear();
+        }
+    }
 }
 
 /// Where the graphs' tensors live and how each run is made.
@@ -114,6 +191,9 @@ struct Io {
     /// The VAE runs on CUDA too and releases its memory like the transformer.
     /// (TensorRT engines keep their own working memory instead.)
     release_vae: bool,
+    /// Where the TensorRT VAE's memories live (`None`: each slice allocates
+    /// its own, in its graph's pool).
+    memory_pool: Option<MemoryPool>,
 }
 
 impl Io {
@@ -162,8 +242,27 @@ impl Graph {
         let started = std::time::Instant::now();
         let (session, active) = onnx::open_session(&rt, cfg.device_index, path, tuning)?;
         let name = path.file_stem().unwrap_or_default().to_string_lossy();
-        log::debug!("{name}: ready on {} after {:.1} s", active.label(), started.elapsed().as_secs_f32());
+        log::debug!(
+            "{name}: ready on {} after {:.1} s{}",
+            active.label(),
+            started.elapsed().as_secs_f32(),
+            used_memory_note(cfg.device_index)
+        );
         let memories = session.outputs().iter().filter(|o| o.name().starts_with("new_mem")).count();
+        let memory_shapes = (0..memories)
+            .map(|i| {
+                let name = format!("new_mem{i}");
+                match session.outputs().iter().find(|o| o.name() == name)?.dtype() {
+                    ValueType::Tensor { ty: ort::value::TensorElementType::Float32, shape, .. }
+                        if shape.iter().all(|side| *side > 0) =>
+                    {
+                        Some(shape.to_vec())
+                    }
+                    _ => None,
+                }
+            })
+            .collect::<Option<Vec<_>>>()
+            .filter(|shapes| !shapes.is_empty());
         let expected_input = if name == "dit" { "vid" } else { "x" };
         if !session.inputs().iter().any(|i| i.name() == expected_input) {
             return Err(Error::Processor(format!(
@@ -171,7 +270,7 @@ impl Graph {
                 path.display()
             )));
         }
-        Ok((Graph { session, memories }, active))
+        Ok((Graph { session, memories, memory_shapes }, active))
     }
 
     /// Run one causal VAE slice. The causal convolutions' memories stay on the
@@ -181,33 +280,68 @@ impl Graph {
         io: &Io,
         first: bool,
         x: Tensor<f32>,
-        memories: &mut Vec<DynValue>,
+        memories: &mut Memories,
     ) -> Result<(Vec<i64>, Vec<f32>)> {
         let mut binding = self.session.create_binding().map_err(err)?;
         binding.bind_input("x", &x).map_err(err)?;
-        if !first {
-            for (i, memory) in memories.iter().enumerate() {
-                binding.bind_input(format!("mem{i}"), memory).map_err(err)?;
+        match memories {
+            Memories::PerSlice(values) => {
+                if !first {
+                    for (i, memory) in values.iter().enumerate() {
+                        binding.bind_input(format!("mem{i}"), memory).map_err(err)?;
+                    }
+                }
+                for i in 0..self.memories {
+                    binding.bind_output_to_device(format!("new_mem{i}"), &io.device_memory).map_err(err)?;
+                }
+            }
+            Memories::Fixed { read, write } => {
+                if read.len() != self.memories || write.len() != self.memories {
+                    return Err(Error::Processor("Internal error: SeedVR2 VAE memories of the wrong graph".into()));
+                }
+                if !first {
+                    for (i, memory) in read.iter().enumerate() {
+                        binding.bind_input(format!("mem{i}"), memory).map_err(err)?;
+                    }
+                }
+                for (i, memory) in write.iter_mut().enumerate() {
+                    binding.bind_output(format!("new_mem{i}"), memory).map_err(err)?;
+                }
             }
         }
         binding.bind_output_to_device("y", &io.cpu_memory).map_err(err)?;
-        for i in 0..self.memories {
-            binding.bind_output_to_device(format!("new_mem{i}"), &io.device_memory).map_err(err)?;
-        }
         let mut outputs = self.session.run_binding_with_options(&binding, io.options(io.release_vae)).map_err(err)?;
         let y = outputs.remove("y").ok_or_else(|| Error::Processor("The SeedVR2 VAE returned no output".into()))?;
-        let mut new_memories = Vec::with_capacity(self.memories);
-        for i in 0..self.memories {
-            new_memories.push(
-                outputs
-                    .remove(format!("new_mem{i}"))
-                    .ok_or_else(|| Error::Processor("The SeedVR2 VAE returned too few memories".into()))?,
-            );
+        match memories {
+            Memories::PerSlice(values) => {
+                let mut new_memories = Vec::with_capacity(self.memories);
+                for i in 0..self.memories {
+                    new_memories.push(
+                        outputs
+                            .remove(format!("new_mem{i}"))
+                            .ok_or_else(|| Error::Processor("The SeedVR2 VAE returned too few memories".into()))?,
+                    );
+                }
+                drop(outputs);
+                *values = new_memories;
+            }
+            Memories::Fixed { read, write } => {
+                drop(outputs);
+                // What this slice wrote is what the next one reads.
+                std::mem::swap(read, write);
+            }
         }
-        drop(outputs);
-        *memories = new_memories;
         let (shape, data) = y.try_extract_tensor::<f32>().map_err(err)?;
         Ok((shape.to_vec(), data.to_vec()))
+    }
+}
+
+/// ", N GB of video memory in use" for the debug log, or nothing when the
+/// driver does not say.
+fn used_memory_note(device_index: u32) -> String {
+    match gpumem::nvidia_memory(device_index) {
+        Some(m) => format!(", {:.1} GB of video memory in use", (m.total - m.free) as f64 / (1u64 << 30) as f64),
+        None => String::new(),
     }
 }
 
@@ -217,13 +351,34 @@ pub fn tensorrt_fits(device_index: u32) -> bool {
     gpumem::nvidia_memory(device_index).is_some_and(|m| m.free >= TENSORRT_MEMORY)
 }
 
+/// The pixels a TensorRT VAE works on for a `w`x`h` frame with `tile` px tiles.
+fn tiled_area(w: usize, h: usize, tile: usize) -> usize {
+    let count = |side: usize| {
+        let side = round_up(side, SIDE_ALIGN).max(tile);
+        tiles::even_spans(side / SPATIAL, tile / SPATIAL, TILE_OVERLAP / SPATIAL, 2).len()
+    };
+    count(w) * count(h) * tile * tile
+}
+
+/// The tile size a TensorRT VAE gets for a `w`x`h` frame when none is asked
+/// for: the default, or the larger one where that is less work and `free`
+/// bytes of video memory are enough for it.
+fn tensorrt_tile(w: usize, h: usize, free: Option<u64>) -> usize {
+    let fits = free.is_some_and(|free| free >= LARGE_TILE_MEMORY);
+    if fits && tiled_area(w, h, LARGE_TILE) < tiled_area(w, h, DEFAULT_TILE) {
+        LARGE_TILE
+    } else {
+        DEFAULT_TILE
+    }
+}
+
 /// The VAE graphs in the order `[enc_first, enc_next, dec_first, dec_next]`.
 type VaeGraphs = [Graph; 4];
 
 impl Model {
-    /// Load the graphs. `tile` is the VAE tile side in latent units (0 = no
-    /// tiling). Returns the model, the provider it runs on and whether the
-    /// VAE was compiled by TensorRT for that tile size.
+    /// Load the graphs. `tile` is the tile side in latent units (0 = no
+    /// tiling) that a VAE compiled by TensorRT gets. Returns the model, the
+    /// provider it runs on and whether the VAE was compiled by TensorRT.
     fn load(cfg: &ProcessorConfig, dir: &Path, tile: usize) -> Result<(Self, ActiveProvider, bool)> {
         let lean = SessionTuning { lean_memory: true, ..SessionTuning::default() };
         let memory = gpumem::nvidia_memory(cfg.device_index);
@@ -257,6 +412,7 @@ impl Model {
             run_options: RunOptions::new().map_err(err)?,
             release_options,
             release_vae: true,
+            memory_pool: None,
         };
 
         if provider == ActiveProvider::Cuda {
@@ -295,7 +451,12 @@ impl Model {
             }
             log::warn!("Without tiling the SeedVR2 VAE cannot use TensorRT; it runs on CUDA, which is slower");
         } else if try_tensorrt {
-            match Self::open_vae_tensorrt(cfg, dir, tile, &io) {
+            // The memory figures of the TensorRT path hold with the pool only.
+            let opened = MemoryPool::open(cfg, &io.device_memory).and_then(|pool| {
+                io.memory_pool = Some(pool);
+                Self::open_vae_tensorrt(cfg, dir, tile, &io)
+            });
+            match opened {
                 Ok(graphs) => vae = Some(graphs),
                 Err(e) if asked_for_tensorrt && !onnx::tensorrt_available(&cfg.onnx) => {
                     return Err(Error::Resource(format!(
@@ -310,6 +471,9 @@ impl Model {
             }
         }
         let tensorrt = vae.is_some();
+        if !tensorrt {
+            io.memory_pool = None;
+        }
         let [enc_first, enc_next, dec_first, dec_next] = match vae {
             Some(graphs) => graphs,
             None => {
@@ -436,13 +600,29 @@ impl Model {
                 .map_err(err)
         };
         let [enc_first, enc_next, dec_first, dec_next] = &mut graphs;
-        let mut memories = Vec::new();
+        let mut memories = Memories::new(io, enc_first)?;
         enc_first.vae_slice(io, true, zeros(3, 5, tile * SPATIAL)?, &mut memories)?;
         enc_next.vae_slice(io, false, zeros(3, 4, tile * SPATIAL)?, &mut memories)?;
-        let mut memories = Vec::new();
+        let mut memories = Memories::new(io, dec_first)?;
         dec_first.vae_slice(io, true, zeros(LATENT, 2, tile)?, &mut memories)?;
         dec_next.vae_slice(io, false, zeros(LATENT, 1, tile)?, &mut memories)?;
+        drop(memories);
         Ok(graphs)
+    }
+
+    /// Memories for the tiles of one encode or decode pass.
+    fn memories(&self, decoder: bool) -> Result<Memories> {
+        Memories::new(&self.io, if decoder { &self.dec_first } else { &self.enc_first })
+    }
+
+    /// The pass that used `memories` is over: give their video memory back.
+    fn release_memories(&mut self, memories: Memories) {
+        drop(memories);
+        if let Some(pool) = &mut self.io.memory_pool {
+            if let Err(e) = pool.release() {
+                log::debug!("The SeedVR2 VAE's memory pool was not emptied: {e}");
+            }
+        }
     }
 
     /// Run one causal VAE slice (see [`Graph::vae_slice`]).
@@ -451,7 +631,7 @@ impl Model {
         decoder: bool,
         first: bool,
         x: Tensor<f32>,
-        memories: &mut Vec<DynValue>,
+        memories: &mut Memories,
     ) -> Result<(Vec<i64>, Vec<f32>)> {
         self.check_cancelled()?;
         let graph = match (decoder, first) {
@@ -694,6 +874,7 @@ impl Clips {
 /// The model plus everything needed to restore one clip.
 struct Engine {
     model: Model,
+    device_index: u32,
     geometry: Geometry,
     seed: u64,
     color_fix: ColorFix,
@@ -735,12 +916,16 @@ impl SeedVr2 {
         let (out_w, out_h) = seedvr2_restore_size(final_w as u32, final_h as u32, cfg.restore_height);
         let (out_w, out_h) = (out_w as usize, out_h as usize);
         let dir = locate_model(model)?;
-        let tile_px = match cfg.tile_size {
-            Some(0) => 0,
-            Some(t) => round_up((t as usize).max(128), SIDE_ALIGN),
-            None => DEFAULT_TILE,
+        let asked_tile = match cfg.tile_size {
+            Some(0) => Some(0),
+            Some(t) => Some(round_up((t as usize).max(128), SIDE_ALIGN)),
+            None => None,
         };
-        let (model, provider, tensorrt) = Model::load(cfg, &dir, tile_px / SPATIAL)?;
+        let tensorrt_tile_px = asked_tile.unwrap_or_else(|| {
+            tensorrt_tile(out_w, out_h, gpumem::nvidia_memory(cfg.device_index).map(|memory| memory.free))
+        });
+        let (model, provider, tensorrt) = Model::load(cfg, &dir, tensorrt_tile_px / SPATIAL)?;
+        let tile_px = if tensorrt { tensorrt_tile_px } else { asked_tile.unwrap_or(DEFAULT_TILE) };
 
         // Fixed-size tiles need a frame of at least one tile.
         let pad = |side: usize| round_up(side, SIDE_ALIGN).max(if tensorrt { tile_px } else { 0 });
@@ -775,6 +960,7 @@ impl SeedVr2 {
         Ok(SeedVr2 {
             engine: Engine {
                 model,
+                device_index: cfg.device_index,
                 geometry,
                 seed: *seed,
                 color_fix: *color_fix,
@@ -825,12 +1011,13 @@ impl Engine {
         let mut sum = vec![0f32; lt * lh * lw * LATENT];
         let mut weight = vec![0f32; lh * lw];
         let plane = g.pad_w * g.pad_h;
+        let mut memories = self.model.memories(false)?;
 
         for (yi, ty) in ys.iter().enumerate() {
             for (xi, tx) in xs.iter().enumerate() {
                 let (tw, th) = (tx.len() * SPATIAL, ty.len() * SPATIAL);
                 let (px0, py0) = (tx.start * SPATIAL, ty.start * SPATIAL);
-                let mut memories = Vec::new();
+                memories.start_tile();
                 let mut lat_t = 0usize;
                 let mut start = 0usize;
                 while start < frames {
@@ -893,6 +1080,7 @@ impl Engine {
                 }
             }
         }
+        self.model.release_memories(memories);
         for (i, v) in sum.iter_mut().enumerate() {
             *v /= weight[(i / LATENT) % (lh * lw)];
         }
@@ -970,13 +1158,14 @@ impl Engine {
         let plane = g.pad_w * g.pad_h;
         let mut out: Vec<Planes> = (0..wanted).map(|_| vec![0f32; 3 * plane]).collect();
         let mut weight = vec![0f32; plane];
+        let mut memories = self.model.memories(true)?;
 
         for (yi, ty) in ys.iter().enumerate() {
             for (xi, tx) in xs.iter().enumerate() {
                 let (tw, th) = (tx.len(), ty.len());
                 let (pw, ph) = (tw * SPATIAL, th * SPATIAL);
                 let (px0, py0) = (tx.start * SPATIAL, ty.start * SPATIAL);
-                let mut memories = Vec::new();
+                memories.start_tile();
                 let mut frame = 0usize;
                 let mut start = 0usize;
                 while start < lt && frame < wanted {
@@ -1023,6 +1212,7 @@ impl Engine {
                 }
             }
         }
+        self.model.release_memories(memories);
         for frame in &mut out {
             for (i, v) in frame.iter_mut().enumerate() {
                 *v /= weight[i % plane];
@@ -1054,15 +1244,25 @@ impl Engine {
         self.model.run_time = std::time::Duration::ZERO;
         let latent = self.encode(&input, frames, &eps)?;
         let encoded = started.elapsed();
+        let mem_encoded = used_memory_note(self.device_index);
         let encode_gpu = std::mem::take(&mut self.model.run_time);
 
         let clean = self.denoise(&noise, &latent, lt)?;
         drop(latent);
         let denoised = started.elapsed();
+        let mem_denoised = used_memory_note(self.device_index);
         let denoise_gpu = std::mem::take(&mut self.model.run_time);
 
         let decoded = self.decode(&clean, lt, count)?;
         let decoded_at = started.elapsed();
+        let mem_decoded = used_memory_note(self.device_index);
+        if !mem_decoded.is_empty() {
+            log::debug!(
+                "SeedVR2 clip {}: after the encoder{mem_encoded}; after the transformer{mem_denoised}; after the \
+                 decoder{mem_decoded}",
+                self.clips_done + 1
+            );
+        }
         let decode_gpu = std::mem::take(&mut self.model.run_time);
 
         // Crop the padding, fix the colours, clamp: per frame and on the CPU,
@@ -1193,6 +1393,25 @@ impl ImageFilter for SeedVr2 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_larger_tensorrt_tile_is_used_where_it_is_less_work_and_fits() {
+        assert_eq!(tiled_area(1440, 1080, 256), 35 * 256 * 256);
+        assert_eq!(tiled_area(1440, 1080, 384), 12 * 384 * 384);
+        let plenty = Some(28u64 << 30);
+        assert_eq!(tensorrt_tile(1440, 1080, plenty), 384);
+        assert_eq!(tensorrt_tile(1920, 1080, plenty), 384);
+        assert_eq!(tensorrt_tile(1280, 720, plenty), 384);
+        // Covered with less waste by the small tiles.
+        assert_eq!(tensorrt_tile(3840, 2160, plenty), 256);
+        assert_eq!(tensorrt_tile(2880, 2160, plenty), 256);
+        // A frame smaller than the tile is padded to it.
+        assert_eq!(tensorrt_tile(320, 240, plenty), 256);
+        // Not enough memory, or an unknown amount.
+        assert_eq!(tensorrt_tile(1440, 1080, Some(LARGE_TILE_MEMORY - 1)), 256);
+        assert_eq!(tensorrt_tile(1440, 1080, Some(LARGE_TILE_MEMORY)), 384);
+        assert_eq!(tensorrt_tile(1440, 1080, None), 256);
+    }
 
     #[test]
     fn what_the_model_runs_on_is_put_in_words() {

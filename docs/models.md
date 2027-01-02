@@ -29,8 +29,8 @@ What to expect (RTX 5090, SeedVR2-3B in half precision):
 | 1280x720  | about 1.5 fps | about 0.9 fps  |
 | 1920x1080 | about 0.7 fps | about 0.45 fps |
 
-Without TensorRT it needs about 20 GB of free video memory, with TensorRT
-about 24 GB. The picture is the same either way.
+It needs about 20 GB of free video memory, with or without TensorRT. The
+picture is the same either way.
 
 It needs ONNX Runtime with NVIDIA's CUDA libraries (2.1 GB) and the model
 (7.7 GB). Neither is in the package because of their size, and TensorRT
@@ -124,7 +124,7 @@ Copy every `.dll` from that `.whl` (1.9 GB) into the `onnxruntime` folder.
 On Linux, install TensorRT 10.14 so that `libnvinfer.so.10` is found.
 
 With `--onnx-provider auto` (the default) TensorRT is used when its libraries
-are in the `onnxruntime` folder and at least 24 GB of video memory is free;
+are in the `onnxruntime` folder and at least 19 GB of video memory is free;
 otherwise SeedVR2 runs as before. `--onnx-provider tensorrt` and
 `--onnx-provider cuda` force one or the other.
 
@@ -156,7 +156,13 @@ or a factor (`-s 2`). Options:
 | `--seedvr2-seed`        | 666       | Noise seed. The same seed gives the same output.                                                   |
 | `--seedvr2-color-fix`   | `wavelet` | Keeps the colours of the source; `none` turns it off.                                              |
 | `--seedvr2-restore-height` | none   | Restore at no more than this height and enlarge the result to the output size. See below.          |
-| `--tile-size`           | 256       | Tile size in pixels for the encoder and decoder. Smaller needs less memory; 0 turns tiling off (not with TensorRT). |
+| `--tile-size`           | 256 or 384 | Tile size in pixels for the encoder and decoder. Smaller needs less memory; 0 turns tiling off (not with TensorRT). |
+
+Tiles are squares of one size that overlap, so some sizes cover a frame with
+less repeated work than others. With TensorRT and 22 GB of free video memory,
+384 px tiles are chosen where they are less work: at 720p and 1080p, where a
+clip then takes about a seventh less time. 2160p is covered best by 256 px
+tiles. Each tile size is compiled once, as described above.
 
 ### Large outputs: restore smaller, then enlarge
 
