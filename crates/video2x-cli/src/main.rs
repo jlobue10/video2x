@@ -68,6 +68,108 @@ fn progress_line(processed: i64, resumed: i64, total: i64, elapsed: Duration) ->
     line
 }
 
+/// `--download`: fetch and install the chosen parts.
+#[cfg(feature = "download")]
+fn download(what: &[args::DownloadArg], show_progress: bool) -> u8 {
+    use args::DownloadArg;
+    use video2x_core::download::{self, Outcome, Step};
+
+    let mut components = Vec::new();
+    let mut add = |c: download::Component| {
+        if !components.contains(&c) {
+            components.push(c);
+        }
+    };
+    for arg in what {
+        match arg {
+            DownloadArg::Seedvr2 => {
+                add(download::RUNTIME);
+                add(download::SEEDVR2);
+            }
+            DownloadArg::Onnx => add(download::RUNTIME),
+            DownloadArg::Tensorrt => {
+                add(download::RUNTIME);
+                add(download::TENSORRT);
+            }
+        }
+    }
+    let root = download::install_root();
+    let size = download::missing_size(&components, &root);
+    if size == 0 {
+        log::info!("Everything asked for is installed already.");
+        return 0;
+    }
+    log::info!("Downloading {:.1} GB into '{}'", size as f64 / 1e9, root.display());
+    log::info!("The CUDA, cuDNN and TensorRT libraries come from NVIDIA under NVIDIA's licence terms.");
+
+    // First Ctrl+C stops and keeps what was downloaded; the second one exits.
+    let stop = Arc::new(AtomicBool::new(false));
+    {
+        let stop = Arc::clone(&stop);
+        let _ = ctrlc::set_handler(move || {
+            if stop.swap(true, Ordering::SeqCst) {
+                term::hard_exit(130);
+            }
+        });
+    }
+
+    let started = Instant::now();
+    let mut shown = Instant::now() - Duration::from_secs(1);
+    let mut first: Option<u64> = None;
+    let mut progress = |p: download::Progress| {
+        let base = *first.get_or_insert(p.done);
+        if !show_progress || shown.elapsed() < Duration::from_millis(200) {
+            return;
+        }
+        shown = Instant::now();
+        let secs = started.elapsed().as_secs_f64();
+        let rate = if secs > 1.0 { (p.done - base) as f64 / secs } else { 0.0 };
+        let mut line = format!(
+            "{}: {:.0} of {:.0} MB ({:.1}%)",
+            match p.step {
+                Step::Downloading => "downloading",
+                Step::Checking => "checking",
+                Step::Unpacking => "unpacking",
+            },
+            p.done as f64 / 1e6,
+            p.total as f64 / 1e6,
+            p.done as f64 * 100.0 / p.total.max(1) as f64
+        );
+        if rate > 0.0 {
+            line.push_str(&format!(
+                "; {:.1} MB/s; remaining={}",
+                rate / 1e6,
+                hms(((p.total - p.done) as f64 / rate) as u64)
+            ));
+        }
+        print!("\r\x1b[K{line}");
+        let _ = std::io::stdout().flush();
+        logger::set_needs_newline(true);
+    };
+    let result = download::install(&components, &root, &mut progress, &|| stop.load(Ordering::SeqCst));
+    logger::finish_line();
+    match result {
+        Ok(Outcome::Done) => {
+            log::info!("Installed in {}.", hms(started.elapsed().as_secs()));
+            0
+        }
+        Ok(Outcome::Cancelled) => {
+            log::warn!("Stopped. What was downloaded is kept; the same command continues it.");
+            2
+        }
+        Err(e) => {
+            log::error!("{e}");
+            1
+        }
+    }
+}
+
+#[cfg(not(feature = "download"))]
+fn download(_what: &[args::DownloadArg], _show_progress: bool) -> u8 {
+    log::error!("This build cannot download (the 'download' feature is disabled). See docs/models.md.");
+    1
+}
+
 fn list_devices() -> u8 {
     match processors::list_devices() {
         Ok(devices) if devices.is_empty() => {
@@ -126,6 +228,10 @@ fn run() -> u8 {
     }
 
     log::info!("Video2X version {}", video2x_core::VERSION);
+
+    if !cli.download.is_empty() {
+        return download(&cli.download, !cli.no_progress);
+    }
 
     let (proc_cfg, enc_cfg) = match (cli.processor_config(), cli.encoder_config()) {
         (Ok(p), Ok(e)) => (p, e),

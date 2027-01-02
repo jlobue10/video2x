@@ -75,6 +75,10 @@ fn latent_frames(padded: usize) -> usize {
     (padded - 1) / 4 + 1
 }
 
+/// The files a model folder holds.
+pub const MODEL_FILES: [&str; 6] =
+    ["dit.onnx", "dit.onnx.data", "vae_enc_first.onnx", "vae_enc_next.onnx", "vae_dec_first.onnx", "vae_dec_next.onnx"];
+
 /// Find the folder holding the model's graphs.
 pub fn locate_model(model: &str) -> Result<PathBuf> {
     let direct = Path::new(model);
@@ -205,6 +209,12 @@ impl Graph {
     }
 }
 
+/// Whether the GPU has the free memory SeedVR2 wants before it uses TensorRT
+/// on its own.
+pub fn tensorrt_fits(device_index: u32) -> bool {
+    gpumem::nvidia_memory(device_index).is_some_and(|m| m.free >= TENSORRT_MEMORY)
+}
+
 /// The VAE graphs in the order `[enc_first, enc_next, dec_first, dec_next]`.
 type VaeGraphs = [Graph; 4];
 
@@ -219,6 +229,14 @@ impl Model {
         // on CUDA even when TensorRT is asked for.
         let asked_for_tensorrt = cfg.onnx.provider == OnnxProvider::TensorRt;
         let base_provider = asked_for_tensorrt.then_some(OnnxProvider::Cuda);
+        // A download that was cut off leaves some of the files; say so
+        // instead of failing somewhere inside ONNX Runtime.
+        if let Some(absent) = MODEL_FILES.iter().find(|name| !dir.join(name).is_file()) {
+            return Err(Error::Resource(format!(
+                "The SeedVR2 model in '{}' is incomplete: {absent} is missing. If its download was interrupted,                  start it again to continue it.",
+                dir.display()
+            )));
+        }
         let (dit, provider) = Graph::open(cfg, &dir.join("dit.onnx"), base_provider, &lean)?;
 
         let device_memory = provider.device_memory(cfg.device_index)?;

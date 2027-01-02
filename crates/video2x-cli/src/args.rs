@@ -29,6 +29,17 @@ pub enum OnnxProviderArg {
     Cpu,
 }
 
+/// What `--download` can fetch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum DownloadArg {
+    /// Everything the seedvr2 processor needs: ONNX Runtime, the NVIDIA CUDA libraries and the model (9.8 GB)
+    Seedvr2,
+    /// ONNX Runtime and the NVIDIA CUDA libraries, for the onnx processor (2.1 GB)
+    Onnx,
+    /// NVIDIA TensorRT, which makes seedvr2 nearly twice as fast on GPUs with 24 GB or more (1.9 GB)
+    Tensorrt,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum ColorFixArg {
     Wavelet,
@@ -61,7 +72,11 @@ Examples:
     video2x -i input.mp4 -o output.mp4 -m 4 -p rife --rife-model rife-v4.6
 
   Restore and upscale real-world footage to 1080p with SeedVR2:
+    video2x --download seedvr2          (once; add tensorrt for more speed)
     video2x -i input.mp4 -o output.mkv -p seedvr2 -w 1920 -h 1080
+
+  Continue a run that was stopped or cut off:
+    video2x -i input.mp4 -o output.mkv -p seedvr2 -w 1920 -h 1080 --resume
 
   Upscale with any ONNX super-resolution model:
     video2x -i input.mp4 -o output.mkv -p onnx --onnx-model model.onnx";
@@ -96,16 +111,20 @@ pub struct Cli {
     #[arg(short = 'l', long)]
     pub list_devices: bool,
 
+    /// Download what the ONNX processors need and the package does not include, then exit
+    #[arg(long, value_enum, value_name = "WHAT", num_args = 1.., value_delimiter = ',')]
+    pub download: Vec<DownloadArg>,
+
     /// Input video file path
-    #[arg(short = 'i', long, required_unless_present = "list_devices")]
+    #[arg(short = 'i', long, required_unless_present_any = ["list_devices", "download"])]
     pub input: Option<PathBuf>,
 
     /// Output video file path
-    #[arg(short = 'o', long, required_unless_present_any = ["list_devices", "benchmark"])]
+    #[arg(short = 'o', long, required_unless_present_any = ["list_devices", "benchmark", "download"])]
     pub output: Option<PathBuf>,
 
     /// Processor to use
-    #[arg(short = 'p', long, value_enum, required_unless_present = "list_devices")]
+    #[arg(short = 'p', long, value_enum, required_unless_present_any = ["list_devices", "download"])]
     pub processor: Option<ProcessorArg>,
 
     /// Hardware acceleration method (decoding)

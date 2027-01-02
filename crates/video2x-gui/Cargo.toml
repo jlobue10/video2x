@@ -17,7 +17,7 @@ ncnn = ["video2x-core/ncnn"]
 onnx = ["video2x-core/onnx"]
 
 [dependencies]
-video2x-core = { path = "../video2x-core", default-features = false }
+video2x-core = { path = "../video2x-core", default-features = false, features = ["download"] }
 eframe = { version = "0.33", default-features = false, features = ["accesskit", "default_fonts", "glow", "wayland", "x11"] }
 log = { workspace = true, features = ["std"] }
 rfd = "0.15"

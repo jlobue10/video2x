@@ -32,10 +32,42 @@ What to expect (RTX 5090, SeedVR2-3B in half precision):
 Without TensorRT it needs about 20 GB of free video memory, with TensorRT
 about 24 GB. The picture is the same either way.
 
-It needs two downloads, neither of which is in the package because of their
-size, and TensorRT is an optional third.
+It needs ONNX Runtime with NVIDIA's CUDA libraries (2.1 GB) and the model
+(7.7 GB). Neither is in the package because of their size, and TensorRT
+(1.9 GB) is an optional third. The programs download them for you.
 
-### 1. ONNX Runtime with CUDA
+### Downloading what it needs
+
+In the window, choose the SeedVR2 mode and press **Download**. Once that is
+in, the same place offers TensorRT on GPUs with the memory for it.
+
+On the command line:
+
+```
+video2x --download seedvr2            # ONNX Runtime, the CUDA libraries and the model (9.8 GB)
+video2x --download seedvr2,tensorrt   # the same plus TensorRT (11.7 GB)
+video2x --download onnx               # only ONNX Runtime and the CUDA libraries, for -p onnx
+```
+
+What is there already is not fetched again. A download that is stopped (Stop
+in the window, Ctrl+C on the command line), or cut off by a lost connection or
+a power cut, continues where it ended the next time it is started. Every file
+is checked against a fixed SHA-256 checksum before it is used, and the
+connection is verified with the certificates your system trusts, so it also
+works behind security software that inspects encrypted connections.
+
+The files go beside the program, into its `onnxruntime` and
+`models/seedvr2-3b-fp16` folders. When the program is installed where it
+cannot write, they go to `%LOCALAPPDATA%\video2x` (Windows) or
+`~/.local/share/video2x` (Linux) instead; `VIDEO2X_DATA_DIR` names another
+place. They come from the ONNX Runtime releases on GitHub, NVIDIA's
+redistributable packages on PyPI and pypi.nvidia.com, and the model's
+repository on Hugging Face. The CUDA, cuDNN and TensorRT libraries are
+NVIDIA's and come under NVIDIA's licence terms.
+
+The rest of this section describes the same files for doing it by hand.
+
+### 1. ONNX Runtime with CUDA, by hand
 
 Make an `onnxruntime` folder beside `video2x.exe` and put these in it:
 
@@ -62,10 +94,9 @@ The folder can live elsewhere: pass `--onnxruntime <folder>` or set
 ships an old one) is never used.
 
 On Linux, use the GPU build of ONNX Runtime for Linux (`libonnxruntime.so`)
-with CUDA 12 and cuDNN 9 from your distribution. The Linux build has been run
-with the CPU build of ONNX Runtime only.
+with CUDA 12 and cuDNN 9, from the download above or from your distribution.
 
-### 2. The SeedVR2 graphs
+### 2. The SeedVR2 graphs, by hand
 
 From <https://huggingface.co/moonbox-dev/SeedVR2-3B-ONNX/tree/main/fp16>
 (Apache-2.0, 7.7 GB), download into `models/seedvr2-3b-fp16` beside the
@@ -81,7 +112,8 @@ Another folder works too: `--seedvr2-model <folder>`.
 
 Most of SeedVR2's time goes into its encoder and decoder (the VAE). NVIDIA's
 TensorRT compiles those two for your GPU, which makes the whole run about
-1.7 times as fast. ONNX Runtime 1.32.0 needs **TensorRT 10.14.1**:
+1.7 times as fast. `video2x --download tensorrt`, or the button in the window,
+fetches it. By hand: ONNX Runtime 1.32.0 needs **TensorRT 10.14.1**:
 
 ```
 pip download --no-deps --only-binary=:all: --platform win_amd64 --python-version 3.10 -d wheels ^

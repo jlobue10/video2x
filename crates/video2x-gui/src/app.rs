@@ -5,9 +5,11 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 use video2x_core::decoder::Decoder;
+use video2x_core::download::Component;
 use video2x_core::resume::{self, Status};
 use video2x_core::{ff, processors};
 
+use crate::fetch::{gigabytes, End, Fetch};
 use crate::job::{self, Codec, Mode, Settings, SizeMode, SourceInfo, HEIGHT_PRESETS};
 use crate::logbuf;
 use crate::worker::{hms, Job, Outcome};
@@ -37,6 +39,12 @@ pub struct App {
     /// The window was asked to close while a job runs.
     closing: bool,
     show_log: bool,
+    /// A download in progress.
+    fetch: Option<Fetch>,
+    /// Why the last download failed, until another one is started.
+    fetch_error: Option<String>,
+    /// What the chosen mode still needs, looked up now and then.
+    ready: Option<(Mode, u32, Instant, Readiness)>,
     /// Start as soon as the window is up (--start).
     start_pending: bool,
     /// Save a picture of the window and close (--screenshot).
@@ -67,7 +75,7 @@ impl App {
             }
         }
         // Start on the fast general mode when SeedVR2's downloads are not there.
-        if seedvr2_problem().is_some() {
+        if readiness(Mode::SeedVr2, settings.device).needs.is_some() {
             settings.mode = Mode::RealEsrganGeneral;
         }
         settings.normalize();
@@ -86,6 +94,9 @@ impl App {
             resume_offered: false,
             closing: false,
             show_log: false,
+            fetch: None,
+            fetch_error: None,
+            ready: None,
             start_pending: launch.start,
             screenshot: launch.screenshot.map(|path| Screenshot {
                 path,
@@ -142,8 +153,11 @@ impl App {
         let prepared = self.settings.paths().and_then(|paths| {
             let processor = self.settings.processor_config(self.source.as_ref())?;
             if self.settings.mode.needs_onnx_runtime() {
-                if let Some(problem) = onnx_problem(self.settings.mode) {
-                    return Err(problem);
+                if self.fetch.is_some() {
+                    return Err("A download is running. Wait for it to finish, or stop it.".into());
+                }
+                if let Some(needs) = self.readiness().needs {
+                    return Err(needs.text);
                 }
             }
             Ok((paths, processor))
@@ -170,6 +184,28 @@ impl App {
         }
         let ctx = ctx.clone();
         self.job = Some(Job::start(&input, &output, processor, encoder, resume, move || ctx.request_repaint()));
+    }
+
+    /// What the chosen mode still needs. Looking it up reads folders and asks
+    /// the GPU driver, so the answer is kept for a few seconds.
+    fn readiness(&mut self) -> Readiness {
+        let (mode, device) = (self.settings.mode, self.settings.device);
+        let fresh = |(m, d, at, _): &(Mode, u32, Instant, Readiness)| {
+            *m == mode && *d == device && at.elapsed() < Duration::from_secs(3)
+        };
+        if !self.ready.as_ref().is_some_and(fresh) {
+            self.ready = Some((mode, device, Instant::now(), readiness(mode, device)));
+        }
+        self.ready.as_ref().map(|(.., r)| r.clone()).unwrap_or_default()
+    }
+
+    fn start_fetch(&mut self, ctx: &egui::Context, components: Vec<Component>) {
+        self.fetch_error = None;
+        self.problem = None;
+        let ctx = ctx.clone();
+        let fetch = Fetch::start(components, move || ctx.request_repaint());
+        log::info!("Downloading into {}", fetch.root.display());
+        self.fetch = Some(fetch);
     }
 
     /// The output size the current choices give, when it can be told in advance.
@@ -207,12 +243,16 @@ impl App {
                 eprintln!("Could not save {}: {e}", shot.path.display());
             }
             self.screenshot = None;
-            match &mut self.job {
-                Some(job) => {
-                    self.closing = true;
-                    job.stop();
-                }
-                None => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            if let Some(fetch) = &self.fetch {
+                fetch.stop();
+            }
+            if let Some(job) = &mut self.job {
+                job.stop();
+            }
+            if self.job.is_some() || self.fetch.is_some() {
+                self.closing = true;
+            } else {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
             return;
         }
@@ -239,38 +279,115 @@ fn probe(path: &Path) -> Result<SourceInfo, String> {
     })
 }
 
-/// Why SeedVR2 cannot run here, if it cannot.
-fn seedvr2_problem() -> Option<String> {
-    onnx_problem(Mode::SeedVr2)
+/// Something a mode lacks, and the download that brings it.
+#[derive(Debug, Clone, PartialEq, Default)]
+struct Needs {
+    components: Vec<Component>,
+    /// Bytes to download; zero when no download brings what is missing.
+    size: u64,
+    /// An earlier download of it did not get to its end.
+    started: bool,
+    text: String,
+    /// Where the download is saved.
+    root: PathBuf,
 }
 
-/// What is missing for a mode that runs through ONNX Runtime.
-fn onnx_problem(mode: Mode) -> Option<String> {
-    #[cfg(feature = "onnx")]
-    {
-        if processors::onnx::locate_runtime(None).is_err() {
-            return Some(
-                "ONNX Runtime was not found. Put it in an 'onnxruntime' folder beside the program; \
-                 docs/models.md lists what goes in it."
-                    .into(),
-            );
-        }
-        if mode == Mode::SeedVr2
-            && processors::seedvr2::locate_model(video2x_core::config::SEEDVR2_DEFAULT_MODEL).is_err()
-        {
-            return Some(
-                "The SeedVR2 model was not found. Download it into 'models/seedvr2-3b-fp16' beside the program; \
-                 docs/models.md has the link."
-                    .into(),
-            );
-        }
-        None
+impl Needs {
+    fn button(&self) -> String {
+        let verb = if self.started { "Continue the download" } else { "Download" };
+        format!("{verb} ({})", gigabytes(self.size))
     }
-    #[cfg(not(feature = "onnx"))]
-    {
-        let _ = mode;
-        Some("This build does not include the ONNX processors.".into())
+}
+
+/// What a mode that runs through ONNX Runtime still lacks.
+#[derive(Debug, Clone, PartialEq, Default)]
+struct Readiness {
+    /// What the mode cannot run without.
+    needs: Option<Needs>,
+    /// TensorRT, when the mode runs and this GPU would gain from it.
+    tensorrt: Option<Needs>,
+}
+
+/// The sentence that says what has to be downloaded.
+#[cfg(feature = "onnx")]
+fn needs_text(titles: &[&str], size: u64, started: bool) -> String {
+    let what = titles.join(" and ");
+    if size == 0 {
+        // Parts are missing that the download does not replace one by one.
+        return format!(
+            "Files of {what} are missing. docs/models.md lists what belongs in the 'onnxruntime' and 'models' folders."
+        );
     }
+    if started {
+        format!("The download of {what} is not finished: {} to go.", gigabytes(size))
+    } else {
+        format!("This needs a one-time download of {}: {what}.", gigabytes(size))
+    }
+}
+
+#[cfg(feature = "onnx")]
+fn readiness(mode: Mode, device: u32) -> Readiness {
+    use processors::{onnx, seedvr2};
+    use video2x_core::download;
+
+    if !mode.needs_onnx_runtime() {
+        return Readiness::default();
+    }
+    let root = download::install_root();
+    let mut components = Vec::new();
+    if !onnx::runtime_found() || download::is_unfinished(&download::RUNTIME, &root) {
+        components.push(download::RUNTIME);
+    }
+    if mode == Mode::SeedVr2 {
+        let complete = seedvr2::locate_model(video2x_core::config::SEEDVR2_DEFAULT_MODEL)
+            .is_ok_and(|dir| seedvr2::MODEL_FILES.iter().all(|name| dir.join(name).is_file()));
+        if !complete {
+            components.push(download::SEEDVR2);
+        }
+    }
+    if !components.is_empty() {
+        let titles: Vec<&str> = components.iter().map(|c| c.title).collect();
+        let size = download::missing_size(&components, &root);
+        let started = components.iter().any(|c| download::is_unfinished(c, &root));
+        let text = needs_text(&titles, size, started);
+        return Readiness { needs: Some(Needs { components, size, started, text, root }), tensorrt: None };
+    }
+
+    // TensorRT is worth offering for SeedVR2 on a GPU with the memory for it,
+    // when the runtime is where downloads go (its libraries must sit beside it).
+    let mut ready = Readiness::default();
+    if mode == Mode::SeedVr2 && !onnx::tensorrt_available(&video2x_core::config::OnnxRuntimeConfig::default()) {
+        let beside_runtime = onnx::locate_runtime(None)
+            .ok()
+            .and_then(|library| {
+                Some(library.parent()?.canonicalize().ok()? == root.join("onnxruntime").canonicalize().ok()?)
+            })
+            .unwrap_or(false);
+        let size = download::missing_size(&[download::TENSORRT], &root);
+        let started = download::is_unfinished(&download::TENSORRT, &root);
+        if beside_runtime && size > 0 && (started || seedvr2::tensorrt_fits(device)) {
+            let text = if started {
+                format!("The download of NVIDIA TensorRT is not finished: {} to go.", gigabytes(size))
+            } else {
+                format!(
+                    "Optional: NVIDIA TensorRT makes SeedVR2 nearly twice as fast on this GPU. It is a {} download, \
+                     and the first run after it spends a few minutes preparing.",
+                    gigabytes(size)
+                )
+            };
+            ready.tensorrt = Some(Needs { components: vec![download::TENSORRT], size, started, text, root });
+        }
+    }
+    ready
+}
+
+#[cfg(not(feature = "onnx"))]
+fn readiness(mode: Mode, _device: u32) -> Readiness {
+    if !mode.needs_onnx_runtime() {
+        return Readiness::default();
+    }
+    let text = "This build does not include the ONNX processors.".to_owned();
+    Readiness { needs: Some(Needs { text, ..Needs::default() }), tensorrt: None }
 }
 
 fn reveal(path: &Path) {
@@ -299,17 +416,35 @@ impl eframe::App for App {
         }
         self.take_screenshot(ctx);
 
-        // Closing while a job runs: stop it first, close when it has ended.
-        if ctx.input(|i| i.viewport().close_requested()) {
+        // Closing while a job or a download runs: stop it first, close when
+        // it has ended. A stopped download keeps what has arrived.
+        if ctx.input(|i| i.viewport().close_requested()) && (self.job.is_some() || self.fetch.is_some()) {
+            if self.closing {
+                // Asked a second time: leave now.
+                video2x_core::exit::terminate(2);
+            }
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.closing = true;
             if let Some(job) = &mut self.job {
-                if self.closing {
-                    // Asked a second time: leave now.
-                    video2x_core::exit::terminate(2);
-                }
-                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                self.closing = true;
                 job.stop();
             }
+            if let Some(fetch) = &self.fetch {
+                fetch.stop();
+            }
+        }
+
+        if self.fetch.as_ref().is_some_and(Fetch::is_finished) {
+            match self.fetch.take().map(Fetch::finish) {
+                Some(End::Done) => log::info!("The download is installed."),
+                Some(End::Stopped) => log::warn!("The download was stopped. It continues from here next time."),
+                Some(End::Failed(e)) => {
+                    log::error!("{e}");
+                    self.fetch_error = Some(e);
+                }
+                None => {}
+            }
+            self.ready = None;
+            self.problem = None;
         }
 
         if self.job.as_ref().is_some_and(Job::is_finished) {
@@ -321,11 +456,11 @@ impl eframe::App for App {
                 None => {}
             }
             self.outcome = outcome;
-            if self.closing {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-            }
         }
-        if self.running() {
+        if self.closing && self.job.is_none() && self.fetch.is_none() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+        if self.running() || self.fetch.is_some() {
             ctx.request_repaint_after(Duration::from_millis(200));
         }
 
@@ -352,7 +487,52 @@ impl App {
         ui.add_space(14.0);
         self.controls(ui, ctx);
         ui.add_space(8.0);
+        self.download_progress(ui);
         self.status(ui);
+    }
+
+    /// Below the mode's description: what it still needs, with the button
+    /// that downloads it.
+    fn download_offer(&mut self, ui: &mut egui::Ui) {
+        if !self.settings.mode.needs_onnx_runtime() || self.fetch.is_some() {
+            return;
+        }
+        let ready = self.readiness();
+        let required = ready.needs.is_some();
+        let Some(needs) = ready.needs.or(ready.tensorrt) else { return };
+        if required {
+            ui.colored_label(ui.visuals().warn_fg_color, &needs.text);
+        } else {
+            ui.weak(&needs.text);
+        }
+        if let Some(error) = &self.fetch_error {
+            ui.colored_label(ui.visuals().error_fg_color, error);
+        }
+        if needs.size > 0 {
+            if ui.button(needs.button()).clicked() {
+                self.start_fetch(ui.ctx(), needs.components.clone());
+            }
+            ui.weak(format!(
+                "It is saved in {}. The CUDA, cuDNN and TensorRT libraries come from NVIDIA under NVIDIA's licence terms.",
+                needs.root.display()
+            ));
+        }
+    }
+
+    /// A running download: how far it is, and the button that stops it.
+    fn download_progress(&mut self, ui: &mut egui::Ui) {
+        let Some(fetch) = &self.fetch else { return };
+        let (fraction, text) = fetch.view().unwrap_or((0.0, "Connecting…".to_owned()));
+        ui.horizontal(|ui| {
+            let stopping = fetch.is_stopping();
+            let label = if stopping { "Stopping…" } else { "Stop download" };
+            if ui.add_enabled(!stopping, egui::Button::new(label)).clicked() {
+                fetch.stop();
+            }
+            ui.add(egui::ProgressBar::new(fraction).show_percentage().desired_height(22.0));
+        });
+        ui.label(text);
+        ui.add_space(8.0);
     }
 
     fn files_rows(&mut self, ui: &mut egui::Ui) {
@@ -444,11 +624,7 @@ impl App {
         ui.vertical(|ui| {
             ui.set_max_width(520.0);
             ui.weak(self.settings.mode.hint());
-            if self.settings.mode.needs_onnx_runtime() {
-                if let Some(problem) = onnx_problem(self.settings.mode) {
-                    ui.colored_label(ui.visuals().warn_fg_color, problem);
-                }
-            }
+            self.download_offer(ui);
         });
         ui.end_row();
 
@@ -707,5 +883,32 @@ impl App {
                 });
             },
         );
+    }
+}
+
+#[cfg(all(test, feature = "onnx"))]
+mod tests {
+    use super::*;
+    use video2x_core::download;
+
+    #[test]
+    fn what_a_mode_needs_is_put_in_words() {
+        let titles = [download::RUNTIME.title, download::SEEDVR2.title];
+        assert_eq!(
+            needs_text(&titles, 9_806_000_000, false),
+            "This needs a one-time download of 9.8 GB: ONNX Runtime with the NVIDIA CUDA libraries and the SeedVR2 \
+             model."
+        );
+        assert_eq!(
+            needs_text(&titles[1..], 6_690_503_344, true),
+            "The download of the SeedVR2 model is not finished: 6.7 GB to go."
+        );
+        assert!(needs_text(&titles[..1], 0, false).starts_with("Files of ONNX Runtime"));
+
+        let needs = Needs { size: 1_879_160_299, ..Needs::default() };
+        assert_eq!(needs.button(), "Download (1.9 GB)");
+        assert_eq!(Needs { started: true, ..needs }.button(), "Continue the download (1.9 GB)");
+        // The modes that do not use ONNX Runtime need nothing.
+        assert_eq!(readiness(Mode::Rife, 0), Readiness::default());
     }
 }

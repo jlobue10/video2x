@@ -8,7 +8,7 @@ license.workspace = true
 repository.workspace = true
 
 [features]
-default = ["ncnn", "onnx"]
+default = ["ncnn", "onnx", "download"]
 # Real-ESRGAN, Real-CUGAN and RIFE through ncnn + Vulkan (needs CMake, a C++17
 # compiler and glslangValidator at build time).
 ncnn = ["dep:video2x-ncnn-sys"]
@@ -16,6 +16,9 @@ ncnn = ["dep:video2x-ncnn-sys"]
 # separate shared library loaded when such a model is used; nothing is linked
 # at build time.
 onnx = ["dep:ort", "dep:half", "dep:libloading"]
+# Fetching ONNX Runtime, the NVIDIA libraries and the SeedVR2 model from
+# inside the program.
+download = ["dep:ureq", "dep:sha2", "dep:zip", "dep:flate2", "dep:tar"]
 
 [dependencies]
 ffmpeg-sys-next.workspace = true
@@ -26,3 +29,10 @@ video2x-ncnn-sys = { path = "../video2x-ncnn-sys", optional = true }
 ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic", "api-22", "cuda", "tensorrt", "directml", "half"], optional = true }
 half = { version = "2", optional = true }
 libloading = { version = "0.8", optional = true }
+# TLS through rustls (built with CMake and a C compiler, like ncnn), checked
+# against the operating system's certificate store.
+ureq = { version = "3", default-features = false, features = ["rustls", "platform-verifier"], optional = true }
+sha2 = { version = "0.10", optional = true }
+zip = { version = "2", default-features = false, features = ["deflate"], optional = true }
+flate2 = { version = "1", optional = true }
+tar = { version = "0.4", default-features = false, optional = true }

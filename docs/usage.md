@@ -6,8 +6,11 @@
 
 1. Choose a video with Browse, or drop one on the window.
 2. Pick what to do. The line below each choice says what it is good at. The
-   SeedVR2 choice needs two downloads first ([models.md](models.md)); the
-   window says so when they are missing, and starts on Real-ESRGAN.
+   SeedVR2 choice needs a one-time download of 9.8 GB first: the window says
+   so when it is missing, starts on Real-ESRGAN, and has a **Download** button
+   below the SeedVR2 choice. The download shows its progress, can be stopped,
+   and continues where it ended when it is started again; the other modes
+   keep working meanwhile. See [models.md](models.md).
 3. Pick the size: a height (the width keeps the source's shape) or a factor.
    The resulting size is shown beside it.
 4. Press Start. Pause, Resume and Stop work while it runs; a stopped file
@@ -23,7 +26,8 @@ format the input may have. "Log" at the right shows what the program is doing,
 including the equivalent `video2x` command line.
 
 Closing the window while a video is being processed stops it first, so the
-file stays playable. Closing a second time ends the program at once.
+file stays playable; a running download is stopped the same way and keeps what
+has arrived. Closing a second time ends the program at once.
 
 For scripts and documentation, the window takes a few options:
 `video2x-gui [video] [--start] [--screenshot <file.png> [--screenshot-after <seconds>]]`.
@@ -42,7 +46,8 @@ video2x -i <input> -o <output> -p <processor> [options]
 # Animation, 4x
 video2x -i input.mp4 -o output.mp4 -p realesrgan -s 4 --realesrgan-model realesr-animevideov3
 
-# Real-world footage to 1080p with SeedVR2 (see models.md for its downloads)
+# Real-world footage to 1080p with SeedVR2 (the first line is needed once)
+video2x --download seedvr2
 video2x -i input.mp4 -o output.mkv -p seedvr2 -h 1080
 
 # Real-world footage, faster and plainer: Real-ESRGAN's general model

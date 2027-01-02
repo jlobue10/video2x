@@ -10,6 +10,19 @@ fn exe_dir() -> Option<PathBuf> {
     env::current_exe().ok()?.parent().map(Path::to_path_buf)
 }
 
+/// The per-user data directory: where downloads go when the program's own
+/// folder cannot be written to.
+pub fn user_data_dir() -> Option<PathBuf> {
+    let var = |name: &str| env::var_os(name).filter(|d| !d.is_empty()).map(PathBuf::from);
+    if cfg!(windows) {
+        var("LOCALAPPDATA").map(|d| d.join("video2x"))
+    } else {
+        var("XDG_DATA_HOME")
+            .map(|d| d.join("video2x"))
+            .or_else(|| var("HOME").map(|home| home.join(".local").join("share").join("video2x")))
+    }
+}
+
 /// Directories searched for resources, in priority order.
 pub fn search_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
@@ -22,15 +35,7 @@ pub fn search_dirs() -> Vec<PathBuf> {
         if let Some(appdir) = env::var_os("APPDIR").filter(|d| !d.is_empty()) {
             dirs.push(PathBuf::from(appdir).join("usr").join("share").join("video2x"));
         }
-        // Per-user data directory.
-        match env::var_os("XDG_DATA_HOME").filter(|d| !d.is_empty()) {
-            Some(d) => dirs.push(PathBuf::from(d).join("video2x")),
-            None => {
-                if let Some(home) = env::var_os("HOME").filter(|d| !d.is_empty()) {
-                    dirs.push(PathBuf::from(home).join(".local").join("share").join("video2x"));
-                }
-            }
-        }
+        dirs.extend(user_data_dir());
         dirs.push(PathBuf::from("/usr/local/share/video2x"));
         dirs.push(PathBuf::from("/usr/share/video2x"));
     }
@@ -39,6 +44,10 @@ pub fn search_dirs() -> Vec<PathBuf> {
         dirs.push(exe.join("..").join("share").join("video2x"));
         // Running from a cargo target directory inside the source tree.
         dirs.push(exe.join("..").join(".."));
+    }
+    if cfg!(windows) {
+        // Downloads made by a copy installed where it cannot write.
+        dirs.extend(user_data_dir());
     }
     dirs
 }

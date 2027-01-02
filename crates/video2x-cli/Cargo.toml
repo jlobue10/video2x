@@ -12,9 +12,10 @@ name = "video2x"
 path = "src/main.rs"
 
 [features]
-default = ["ncnn", "onnx"]
+default = ["ncnn", "onnx", "download"]
 ncnn = ["video2x-core/ncnn"]
 onnx = ["video2x-core/onnx"]
+download = ["video2x-core/download"]
 
 [dependencies]
 video2x-core = { path = "../video2x-core", default-features = false }

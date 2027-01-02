@@ -84,6 +84,22 @@ pub fn locate_runtime(explicit: Option<&Path>) -> Result<PathBuf> {
     )))
 }
 
+/// Whether ONNX Runtime is there to be loaded: as a file where
+/// [`locate_runtime`] looks, or (Unix) in one of the folders the system's
+/// loader searches.
+pub fn runtime_found() -> bool {
+    let Ok(library) = locate_runtime(None) else { return false };
+    if library.is_file() {
+        return true;
+    }
+    // A bare name left to the loader.
+    let from_env = std::env::var_os("LD_LIBRARY_PATH").unwrap_or_default();
+    let usual = ["/usr/lib", "/usr/lib64", "/usr/local/lib", "/usr/lib/x86_64-linux-gnu", "/usr/lib/aarch64-linux-gnu"];
+    std::env::split_paths(&from_env)
+        .chain(usual.iter().map(PathBuf::from))
+        .any(|dir| !dir.as_os_str().is_empty() && dir.join(&library).is_file())
+}
+
 #[cfg(windows)]
 fn add_dll_directory(dir: &Path) {
     use std::os::windows::ffi::OsStrExt;

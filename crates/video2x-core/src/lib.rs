@@ -7,6 +7,8 @@
 pub mod config;
 pub mod convert;
 pub mod decoder;
+#[cfg(feature = "download")]
+pub mod download;
 pub mod encoder;
 pub mod error;
 pub mod exit;
