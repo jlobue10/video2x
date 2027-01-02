@@ -233,6 +233,7 @@ mod tests {
             device_index: 0,
             tile_size: None,
             restore_height: None,
+            auto_clip: false,
             onnx: Default::default(),
         };
         assert_eq!(output_dimensions(&cfg, 1920, 1080, Some(2)).unwrap(), (3840, 2160));

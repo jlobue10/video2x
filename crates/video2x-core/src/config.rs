@@ -182,6 +182,10 @@ pub struct ProcessorConfig {
     /// larger output is reached by enlarging its result. `None` restores at
     /// the output size. The time a run takes follows the restored area.
     pub restore_height: Option<u32>,
+    /// SeedVR2 only: the clip length in the processor is the default and not
+    /// the user's choice, so longer clips are taken where the video memory
+    /// allows them. (Longer clips spend less on the frames neighbours share.)
+    pub auto_clip: bool,
     /// ONNX Runtime settings (ONNX and SeedVR2 processors).
     pub onnx: OnnxRuntimeConfig,
 }
@@ -473,6 +477,7 @@ mod tests {
             device_index: 0,
             tile_size: None,
             restore_height: None,
+            auto_clip: false,
             onnx: Default::default(),
         }
     }

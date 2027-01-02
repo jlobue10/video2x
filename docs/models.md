@@ -151,7 +151,7 @@ or a factor (`-s 2`). Options:
 
 | Option                  | Default   | Meaning                                                                                            |
 | ----------------------- | --------- | -------------------------------------------------------------------------------------------------- |
-| `--seedvr2-clip`        | 21        | Frames restored together (4n+1). Longer clips are steadier over time and need more memory.          |
+| `--seedvr2-clip`        | 21 or 33  | Frames restored together (4n+1). Longer clips are steadier over time and need more memory.          |
 | `--seedvr2-overlap`     | 4         | Frames shared by neighbouring clips and cross-faded, so clip borders do not show.                   |
 | `--seedvr2-seed`        | 666       | Noise seed. The same seed gives the same output.                                                   |
 | `--seedvr2-color-fix`   | `wavelet` | Keeps the colours of the source; `none` turns it off.                                              |
@@ -163,6 +163,14 @@ less repeated work than others. With TensorRT and 22 GB of free video memory,
 384 px tiles are chosen where they are less work: at 720p and 1080p, where a
 clip then takes about a seventh less time. 2160p is covered best by 256 px
 tiles. Each tile size is compiled once, as described above.
+
+Neighbouring clips share four frames, so longer clips spend less on them: a
+frame costs about a tenth less in clips of 33 than in clips of 21. Clips of 33
+are taken when no length is given, TensorRT is in use, 26 GB of video memory
+is free (a 32 GB card) and the frame is one they were measured to fit:
+1920x1080, 1440x1080, 1280x720 and smaller. Larger and squarer frames keep
+21, because the transformer's memory grows steeply with them. Giving
+`--seedvr2-clip` fixes the length.
 
 ### Large outputs: restore smaller, then enlarge
 

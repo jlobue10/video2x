@@ -73,6 +73,24 @@ pub const TENSORRT_MEMORY: u64 = 19 << 30;
 /// for the VAE, while 3840x2160 is covered best by the small ones.
 const LARGE_TILE: usize = 384;
 const LARGE_TILE_MEMORY: u64 = 22 << 30;
+/// The transformer's memory grows with its tile, steeply near the largest
+/// (2.3 GiB more at 128x128 latent units than at 128x98): the larger VAE
+/// tile then needs this much more.
+const LARGE_DIT_TILE_AREA: usize = 128 * 98;
+const LARGE_DIT_TILE_MEMORY: u64 = 3 << 30;
+/// Clips of this many frames are restored together when no length is asked
+/// for, the VAE runs on TensorRT and there is room: 29 of 33 frames are new
+/// instead of 17 of 21, which makes a frame about a tenth cheaper, and longer
+/// clips are steadier over time.
+///
+/// The transformer's memory for them does not follow a simple rule, so the
+/// limits are what was measured on a 32 GB card: 23.5 GiB at the peak while
+/// its tiles are no larger than 128x76 latent units (1920x1080, 1440x1080,
+/// 1280x720 and smaller frames), 24.7 GiB at 120x90, the whole card at
+/// 128x98 (1920x1440), and a failed run at 128x128.
+const LONG_CLIP: usize = 33;
+const LONG_CLIP_MEMORY: u64 = 26 << 30;
+const LONG_CLIP_DIT_TILE_AREA: usize = 128 * 76;
 
 /// Number of frames the model sees for `frames` real ones: 4n + 1, at least 5.
 pub fn padded_frame_count(frames: usize) -> usize {
@@ -360,11 +378,41 @@ fn tiled_area(w: usize, h: usize, tile: usize) -> usize {
     count(w) * count(h) * tile * tile
 }
 
+/// The area of the largest tile the transformer works on for a `w`x`h`
+/// frame, in latent units.
+fn transformer_tile_area(w: usize, h: usize) -> usize {
+    let side = |px: usize| {
+        let spans = tiles::balanced_spans(round_up(px, SIDE_ALIGN) / SPATIAL, DIT_TILE, DIT_OVERLAP, 2);
+        spans.iter().map(|span| span.len()).max().unwrap_or(0)
+    };
+    side(w) * side(h)
+}
+
+/// The clip length for a `w`x`h` frame: `asked`, or a longer one when the
+/// length is the processor's to choose (`auto`), the VAE runs on TensorRT
+/// (the only path the memory was measured on) and `free` bytes of video
+/// memory are enough.
+fn clip_length(asked: usize, auto: bool, tensorrt: bool, w: usize, h: usize, free: Option<u64>) -> usize {
+    let fits = tensorrt
+        && transformer_tile_area(w, h) <= LONG_CLIP_DIT_TILE_AREA
+        && free.is_some_and(|free| free >= LONG_CLIP_MEMORY);
+    if auto && fits {
+        asked.max(LONG_CLIP)
+    } else {
+        asked
+    }
+}
+
 /// The tile size a TensorRT VAE gets for a `w`x`h` frame when none is asked
 /// for: the default, or the larger one where that is less work and `free`
 /// bytes of video memory are enough for it.
 fn tensorrt_tile(w: usize, h: usize, free: Option<u64>) -> usize {
-    let fits = free.is_some_and(|free| free >= LARGE_TILE_MEMORY);
+    let needed = if transformer_tile_area(w, h) > LARGE_DIT_TILE_AREA {
+        LARGE_TILE_MEMORY + LARGE_DIT_TILE_MEMORY
+    } else {
+        LARGE_TILE_MEMORY
+    };
+    let fits = free.is_some_and(|free| free >= needed);
     if fits && tiled_area(w, h, LARGE_TILE) < tiled_area(w, h, DEFAULT_TILE) {
         LARGE_TILE
     } else {
@@ -921,11 +969,12 @@ impl SeedVr2 {
             Some(t) => Some(round_up((t as usize).max(128), SIDE_ALIGN)),
             None => None,
         };
-        let tensorrt_tile_px = asked_tile.unwrap_or_else(|| {
-            tensorrt_tile(out_w, out_h, gpumem::nvidia_memory(cfg.device_index).map(|memory| memory.free))
-        });
+        // What is free before the model is loaded decides the tile and the clip.
+        let free = gpumem::nvidia_memory(cfg.device_index).map(|memory| memory.free);
+        let tensorrt_tile_px = asked_tile.unwrap_or_else(|| tensorrt_tile(out_w, out_h, free));
         let (model, provider, tensorrt) = Model::load(cfg, &dir, tensorrt_tile_px / SPATIAL)?;
         let tile_px = if tensorrt { tensorrt_tile_px } else { asked_tile.unwrap_or(DEFAULT_TILE) };
+        let clip_frames = clip_length(*clip_frames as usize, cfg.auto_clip, tensorrt, out_w, out_h, free);
 
         // Fixed-size tiles need a frame of at least one tile.
         let pad = |side: usize| round_up(side, SIDE_ALIGN).max(if tensorrt { tile_px } else { 0 });
@@ -967,7 +1016,7 @@ impl SeedVr2 {
                 resizer: Resizer::new(),
                 clips_done: 0,
             },
-            clips: Clips::new(*clip_frames as usize, *clip_overlap as usize),
+            clips: Clips::new(clip_frames, *clip_overlap as usize),
             depth: Depth::Eight,
             runs_on: runs_on_text(provider, tensorrt),
             final_size: (final_w, final_h),
@@ -1411,6 +1460,42 @@ mod tests {
         assert_eq!(tensorrt_tile(1440, 1080, Some(LARGE_TILE_MEMORY - 1)), 256);
         assert_eq!(tensorrt_tile(1440, 1080, Some(LARGE_TILE_MEMORY)), 384);
         assert_eq!(tensorrt_tile(1440, 1080, None), 256);
+        // The transformer's largest tile takes more memory itself.
+        assert_eq!(tensorrt_tile(1920, 1440, Some(LARGE_TILE_MEMORY)), 384);
+        assert_eq!(tensorrt_tile(1024, 1024, Some(LARGE_TILE_MEMORY)), 256);
+        assert_eq!(tensorrt_tile(1024, 1024, Some(LARGE_TILE_MEMORY + LARGE_DIT_TILE_MEMORY)), 384);
+    }
+
+    #[test]
+    fn the_transformer_tile_of_common_frames() {
+        assert_eq!(transformer_tile_area(1440, 1080), 98 * 76);
+        assert_eq!(transformer_tile_area(1920, 1080), 128 * 76);
+        assert_eq!(transformer_tile_area(1280, 720), 88 * 90);
+        assert_eq!(transformer_tile_area(960, 720), 120 * 90);
+        assert_eq!(transformer_tile_area(1920, 1440), 128 * 98);
+        assert_eq!(transformer_tile_area(1024, 1024), 128 * 128);
+        assert_eq!(transformer_tile_area(640, 480), 80 * 60);
+    }
+
+    #[test]
+    fn longer_clips_are_taken_where_they_were_measured_to_fit() {
+        let plenty = Some(28u64 << 30);
+        let auto = |w, h, free| clip_length(21, true, true, w, h, free);
+        for (w, h) in [(1440, 1080), (1920, 1080), (1922, 1080), (1280, 720), (640, 480)] {
+            assert_eq!(auto(w, h, plenty), 33, "{w}x{h}");
+        }
+        // Frames whose transformer tiles are too large for 33 frames.
+        for (w, h) in [(960, 720), (1920, 1440), (1024, 1024), (2880, 2160), (3840, 2160)] {
+            assert_eq!(auto(w, h, plenty), 21, "{w}x{h}");
+        }
+        // Too little memory, or an unknown amount.
+        assert_eq!(auto(1440, 1080, Some(LONG_CLIP_MEMORY)), 33);
+        assert_eq!(auto(1440, 1080, Some(LONG_CLIP_MEMORY - 1)), 21);
+        assert_eq!(auto(1440, 1080, None), 21);
+        // A length the user gave stays, and so does the default off TensorRT.
+        assert_eq!(clip_length(21, false, true, 1440, 1080, plenty), 21);
+        assert_eq!(clip_length(21, true, false, 1440, 1080, plenty), 21);
+        assert_eq!(clip_length(45, true, true, 1440, 1080, plenty), 45);
     }
 
     #[test]

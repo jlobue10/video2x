@@ -314,8 +314,9 @@ pub struct Cli {
     pub seedvr2_model: String,
 
     /// Frames restored together (4n + 1); longer clips are steadier and need more GPU memory
-    #[arg(long, default_value_t = config::SEEDVR2_DEFAULT_CLIP, help_heading = "SeedVR2 options")]
-    pub seedvr2_clip: u32,
+    /// [default: 21, or 33 where the video memory allows it]
+    #[arg(long, value_name = "FRAMES", help_heading = "SeedVR2 options")]
+    pub seedvr2_clip: Option<u32>,
 
     /// Frames shared and cross-faded between consecutive clips
     #[arg(long, default_value_t = config::SEEDVR2_DEFAULT_OVERLAP, help_heading = "SeedVR2 options")]
@@ -396,7 +397,7 @@ impl Cli {
                     model: self.seedvr2_model.clone(),
                     scale: self.scaling_factor.unwrap_or(1),
                     seed: self.seedvr2_seed,
-                    clip_frames: self.seedvr2_clip,
+                    clip_frames: self.seedvr2_clip.unwrap_or(config::SEEDVR2_DEFAULT_CLIP),
                     clip_overlap: self.seedvr2_overlap,
                     color_fix: match self.seedvr2_color_fix {
                         ColorFixArg::Wavelet => ColorFix::Wavelet,
@@ -412,6 +413,7 @@ impl Cli {
             device_index: self.device,
             tile_size: self.tile_size,
             restore_height: self.seedvr2_restore_height,
+            auto_clip: self.processor == Some(ProcessorArg::Seedvr2) && self.seedvr2_clip.is_none(),
             onnx: OnnxRuntimeConfig {
                 library: self.onnxruntime.clone(),
                 provider: match self.onnx_provider {
@@ -554,6 +556,11 @@ mod tests {
         let with = |more: &[&str]| parse(&[&base[..], more].concat()).unwrap().processor_config();
         assert_eq!(with(&["--seedvr2-restore-height", "1080"]).unwrap().restore_height, Some(1080));
         assert!(with(&["--seedvr2-restore-height", "32"]).is_err(), "too small");
+        // A clip length that is not given may be chosen by the processor.
+        assert!(with(&[]).unwrap().auto_clip);
+        let fixed = with(&["--seedvr2-clip", "21"]).unwrap();
+        assert!(!fixed.auto_clip);
+        assert!(matches!(fixed.processor, Processor::SeedVr2 { clip_frames: 21, .. }));
         // Only SeedVR2 restores at a size of its own.
         let other = parse(&["-i", "a", "-o", "b", "-p", "realesrgan", "-s", "4", "--seedvr2-restore-height", "1080"]);
         assert!(other.unwrap().processor_config().is_err());

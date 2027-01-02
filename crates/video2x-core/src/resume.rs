@@ -707,6 +707,7 @@ mod tests {
             device_index: 0,
             tile_size: None,
             restore_height: None,
+            auto_clip: false,
             onnx: OnnxRuntimeConfig::default(),
         };
         let enc_cfg = EncoderConfig::default();

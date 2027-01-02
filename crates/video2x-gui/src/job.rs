@@ -357,6 +357,7 @@ impl Settings {
             device_index: self.device,
             tile_size: None,
             restore_height: if self.mode == Mode::SeedVr2 { self.restore_height } else { None },
+            auto_clip: self.mode == Mode::SeedVr2,
             onnx: OnnxRuntimeConfig::default(),
         };
         config.validate().map_err(|e| e.to_string())?;
@@ -565,6 +566,19 @@ mod tests {
         s.normalize();
         assert_eq!(s.processor_config(Some(&SD)).unwrap().restore_height, None);
         assert!(!s.command_line(Some(&SD)).unwrap().contains("restore"));
+    }
+
+    #[test]
+    fn seedvr2_may_choose_its_clip_length() {
+        let mut s = settings(Mode::SeedVr2);
+        s.input = "in.mp4".into();
+        s.height = 1080;
+        // The window has no clip length to set, and neither has its command line.
+        assert!(s.processor_config(Some(&SD)).unwrap().auto_clip);
+        assert!(!s.command_line(Some(&SD)).unwrap().contains("seedvr2-clip"));
+        s.mode = Mode::RealEsrganGeneral;
+        s.normalize();
+        assert!(!s.processor_config(Some(&SD)).unwrap().auto_clip);
     }
 
     #[test]
