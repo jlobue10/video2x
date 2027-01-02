@@ -88,6 +88,9 @@ pub const SEEDVR2_DEFAULT_CLIP: u32 = 21;
 pub const SEEDVR2_DEFAULT_OVERLAP: u32 = 4;
 /// Folder name of the default SeedVR2 model under `models/`.
 pub const SEEDVR2_DEFAULT_MODEL: &str = "seedvr2-3b-fp16";
+/// The scaling factors SeedVR2 takes. The factor only counts when no output
+/// size is given.
+pub const SEEDVR2_SCALES: std::ops::RangeInclusive<u32> = 1..=8;
 
 /// Which processor to run and its settings.
 #[derive(Debug, Clone, PartialEq)]
@@ -302,7 +305,7 @@ impl ProcessorConfig {
                 if model.is_empty() {
                     return bad("A SeedVR2 model folder must be given.".into());
                 }
-                if !(1..=8).contains(scale) {
+                if !SEEDVR2_SCALES.contains(scale) {
                     return bad("Scaling factor must be between 1 and 8 for SeedVR2.".into());
                 }
                 if *clip_frames < 5 || (*clip_frames - 1) % 4 != 0 {

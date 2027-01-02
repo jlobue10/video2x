@@ -36,8 +36,9 @@ pub struct App {
     problem: Option<String>,
     /// Set after Start was pressed for an output that already exists.
     overwrite_pending: Option<PathBuf>,
-    /// That output is an unfinished run of the same job, which can be continued.
-    resume_offered: bool,
+    /// What was found there when the question was put: an unfinished run of
+    /// the same job (which can be continued), one of another job, or neither.
+    found: Status,
     /// The window was asked to close while a job runs.
     closing: bool,
     show_log: bool,
@@ -94,7 +95,7 @@ impl App {
             outcome: None,
             problem: None,
             overwrite_pending: None,
-            resume_offered: false,
+            found: Status::Nothing,
             closing: false,
             show_log: false,
             fetch: None,
@@ -173,14 +174,15 @@ impl App {
             }
         };
         let encoder = self.settings.encoder_config();
-        let unfinished = resume::status(&input, &output, &processor, &encoder) == Status::Ready;
-        if (output.exists() || unfinished) && self.overwrite_pending.as_deref() != Some(output.as_path()) {
+        let found = resume::status(&input, &output, &processor, &encoder);
+        let answered = (self.overwrite_pending.as_deref() == Some(output.as_path())).then_some(self.found);
+        if must_ask(output.exists(), found, answered) {
             self.overwrite_pending = Some(output);
-            self.resume_offered = unfinished;
+            self.found = found;
             return;
         }
         self.overwrite_pending = None;
-        let resume = resume && unfinished;
+        let resume = resume && found == Status::Ready;
 
         if let Ok(line) = self.settings.command_line(self.source.as_ref()) {
             log::info!("{line}");
@@ -377,6 +379,30 @@ fn runs_on_line(runs_on: &str, tensorrt_installed: bool) -> String {
         format!("Running on {runs_on} without TensorRT: the slower path. The log says why.")
     } else {
         format!("Running on {runs_on}.")
+    }
+}
+
+/// Whether Start has to ask before it writes to the output. `answered` is
+/// what the question that is on screen for this output was about: an answer
+/// only counts for that, since choices changed in the meantime can turn
+/// "continue it" into "replace it".
+fn must_ask(exists: bool, found: Status, answered: Option<Status>) -> bool {
+    (exists || found != Status::Nothing) && answered != Some(found)
+}
+
+/// What is asked before a file that exists is written to.
+fn overwrite_question(path: &Path, found: Status) -> String {
+    let path = path.display();
+    match found {
+        Status::Ready => format!(
+            "{path} is an unfinished run with these settings. Resume continues it where it stopped; Start over \
+             replaces it."
+        ),
+        Status::Changed => format!(
+            "{path} is an unfinished run that was started with other choices or another input. Overwrite replaces \
+             it and the work in it is lost. To continue it, press Cancel and set the choices it was started with."
+        ),
+        Status::Nothing => format!("{path} already exists. Press Overwrite to replace it."),
     }
 }
 
@@ -878,7 +904,7 @@ impl App {
                 }
             } else {
                 let asking = self.overwrite_pending.is_some();
-                let resumable = asking && self.resume_offered;
+                let resumable = asking && self.found == Status::Ready;
                 let label = match (asking, resumable) {
                     (false, _) => "Start",
                     (true, true) => "Resume",
@@ -925,15 +951,7 @@ impl App {
             return;
         }
         if let Some(path) = &self.overwrite_pending {
-            let text = if self.resume_offered {
-                format!(
-                    "{} is an unfinished run with these settings. Resume continues it where it stopped; Start over \
-                     replaces it.",
-                    path.display()
-                )
-            } else {
-                format!("{} already exists. Press Overwrite to replace it.", path.display())
-            };
+            let text = overwrite_question(path, self.found);
             ui.colored_label(ui.visuals().warn_fg_color, text);
             return;
         }
@@ -1034,6 +1052,35 @@ mod tests {
         assert_eq!(Needs { started: true, ..needs }.button(), "Continue the download (1.9 GB)");
         // The modes that do not use ONNX Runtime need nothing.
         assert_eq!(readiness(Mode::Rife, 0), Readiness::default());
+    }
+
+    #[test]
+    fn an_unfinished_run_of_another_job_is_not_called_just_a_file() {
+        let path = Path::new("clip_seedvr2_2160p.mkv");
+        assert!(overwrite_question(path, Status::Ready).contains("Resume continues it"));
+        let changed = overwrite_question(path, Status::Changed);
+        assert!(changed.contains("unfinished run") && changed.contains("is lost") && changed.contains("Cancel"));
+        assert_eq!(
+            overwrite_question(path, Status::Nothing),
+            "clip_seedvr2_2160p.mkv already exists. Press Overwrite to replace it."
+        );
+    }
+
+    #[test]
+    fn an_answer_counts_only_for_the_question_that_was_shown() {
+        // Nothing there: start at once.
+        assert!(!must_ask(false, Status::Nothing, None));
+        // A file, or what an interrupted run left (perhaps only its set-aside part): ask first.
+        assert!(must_ask(true, Status::Nothing, None));
+        assert!(must_ask(false, Status::Ready, None));
+        assert!(must_ask(true, Status::Changed, None));
+        // Answered: go ahead.
+        assert!(!must_ask(true, Status::Ready, Some(Status::Ready)));
+        assert!(!must_ask(true, Status::Nothing, Some(Status::Nothing)));
+        // "Resume" was offered, then a choice was changed: pressing the
+        // button again must not replace the unfinished file unasked.
+        assert!(must_ask(true, Status::Changed, Some(Status::Ready)));
+        assert!(must_ask(true, Status::Ready, Some(Status::Changed)));
     }
 
     #[test]

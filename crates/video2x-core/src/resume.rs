@@ -16,7 +16,7 @@ use std::os::raw::c_int;
 use std::path::{Path, PathBuf};
 use std::ptr;
 
-use crate::config::{EncoderConfig, ProcessorConfig};
+use crate::config::{EncoderConfig, Processor, ProcessorConfig, SEEDVR2_SCALES};
 use crate::encoder::Encoder;
 use crate::error::{Error, Result};
 use crate::ff::{self, sys, BitstreamFilter, Frame, Packet, Rational};
@@ -69,10 +69,26 @@ impl Identity {
         let meta = std::fs::metadata(input)?;
         let modified =
             meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
-        let mut settings = FNV_START;
-        fnv1a(&mut settings, settings_text(proc_cfg, enc_cfg).as_bytes());
-        Ok(Identity { input_size: meta.len(), input_modified: modified, settings })
+        Ok(Identity { input_size: meta.len(), input_modified: modified, settings: settings_hash(proc_cfg, enc_cfg) })
     }
+
+    /// Whether `marker`, left by an earlier run, stands for the same input
+    /// and the same picture as this one.
+    fn continues(&self, marker: &Identity, proc_cfg: &ProcessorConfig, enc_cfg: &EncoderConfig) -> bool {
+        (self.input_size, self.input_modified) == (marker.input_size, marker.input_modified)
+            && (self.settings == marker.settings || {
+                let encoders = same_encoding(enc_cfg);
+                same_picture(proc_cfg)
+                    .iter()
+                    .any(|proc_cfg| encoders.iter().any(|enc_cfg| settings_hash(proc_cfg, enc_cfg) == marker.settings))
+            })
+    }
+}
+
+fn settings_hash(proc_cfg: &ProcessorConfig, enc_cfg: &EncoderConfig) -> u64 {
+    let mut hash = FNV_START;
+    fnv1a(&mut hash, settings_text(proc_cfg, enc_cfg).as_bytes());
+    hash
 }
 
 /// The settings that decide the picture, as the text a run is recognised by.
@@ -84,6 +100,44 @@ fn settings_text(proc_cfg: &ProcessorConfig, enc_cfg: &EncoderConfig) -> String 
         text.push_str(&format!("|restore_height={height}"));
     }
     text
+}
+
+/// `proc_cfg` and the other settings that give the very same picture, so
+/// that a run started with any of them can be continued with it.
+///
+/// SeedVR2's scaling factor only counts when no output size is given, but it
+/// is part of the text above all the same. The window fills it in from its
+/// (hidden) factor choice and the command line from `-s`, so without this a
+/// run started in one could not be continued in the other.
+fn same_picture(proc_cfg: &ProcessorConfig) -> Vec<ProcessorConfig> {
+    let mut all = vec![proc_cfg.clone()];
+    if let Processor::SeedVr2 { scale: own, .. } = proc_cfg.processor {
+        if proc_cfg.width.is_some() || proc_cfg.height.is_some() {
+            all.extend(SEEDVR2_SCALES.filter(|&other| other != own).map(|other| {
+                let mut cfg = proc_cfg.clone();
+                if let Processor::SeedVr2 { scale, .. } = &mut cfg.processor {
+                    *scale = other;
+                }
+                cfg
+            }));
+        }
+    }
+    all
+}
+
+/// `enc_cfg` and the other settings that encode the very same way. The
+/// encoder's delay is only set when it is above zero; the command line
+/// leaves it at 0 and the window at -1.
+fn same_encoding(enc_cfg: &EncoderConfig) -> Vec<EncoderConfig> {
+    let mut all = vec![enc_cfg.clone()];
+    if enc_cfg.delay <= 0 {
+        all.extend([0, -1].into_iter().filter(|&other| other != enc_cfg.delay).map(|delay| {
+            let mut cfg = enc_cfg.clone();
+            cfg.delay = delay;
+            cfg
+        }));
+    }
+    all
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -149,7 +203,7 @@ pub fn status(input: &Path, output: &Path, proc_cfg: &ProcessorConfig, enc_cfg: 
         return Status::Nothing;
     }
     match (Marker::read(output), Identity::of(input, proc_cfg, enc_cfg)) {
-        (Some(marker), Ok(identity)) if marker.identity == identity => Status::Ready,
+        (Some(marker), Ok(identity)) if identity.continues(&marker.identity, proc_cfg, enc_cfg) => Status::Ready,
         _ => Status::Changed,
     }
 }
@@ -721,6 +775,81 @@ mod tests {
         assert_ne!(with_1080, before);
         proc_cfg.restore_height = Some(720);
         assert_ne!(settings_text(&proc_cfg, &enc_cfg), with_1080);
+    }
+
+    #[test]
+    fn settings_that_are_not_used_do_not_make_another_run() {
+        use crate::config::{ColorFix, OnnxRuntimeConfig, Processor};
+        let seedvr2 = |scale: u32, height: Option<u32>| ProcessorConfig {
+            processor: Processor::SeedVr2 {
+                model: "seedvr2-3b-fp16".into(),
+                scale,
+                seed: 666,
+                clip_frames: 21,
+                clip_overlap: 4,
+                color_fix: ColorFix::Wavelet,
+            },
+            width: None,
+            height,
+            device_index: 0,
+            tile_size: None,
+            restore_height: None,
+            auto_clip: true,
+            onnx: OnnxRuntimeConfig::default(),
+        };
+        let enc_cfg = EncoderConfig::default();
+        let dir = std::env::temp_dir().join(format!("v2x-resume-factor-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (input, output) = (dir.join("in.mkv"), dir.join("out.mkv"));
+        std::fs::write(&input, b"input").unwrap();
+        std::fs::write(&output, b"unfinished").unwrap();
+        let status = |cfg: &ProcessorConfig| status(&input, &output, cfg, &enc_cfg);
+
+        // The window (factor choice left at 2) started it with a height.
+        write_marker(&input, &output, &seedvr2(2, Some(2160)), &enc_cfg, 1).unwrap();
+        assert_eq!(status(&seedvr2(2, Some(2160))), Status::Ready);
+        // `video2x -h 2160` has factor 1, the window may have any other choice.
+        assert_eq!(status(&seedvr2(1, Some(2160))), Status::Ready);
+        assert_eq!(status(&seedvr2(4, Some(2160))), Status::Ready);
+        // Another size is another picture.
+        assert_eq!(status(&seedvr2(2, Some(1080))), Status::Changed);
+        assert_eq!(status(&seedvr2(2, None)), Status::Changed);
+        let mut restored = seedvr2(1, Some(2160));
+        restored.restore_height = Some(1080);
+        assert_eq!(status(&restored), Status::Changed);
+        let mut seeded = seedvr2(1, Some(2160));
+        if let Processor::SeedVr2 { seed, .. } = &mut seeded.processor {
+            *seed = 7;
+        }
+        assert_eq!(status(&seeded), Status::Changed);
+
+        // Without a size the factor is the size.
+        write_marker(&input, &output, &seedvr2(2, None), &enc_cfg, 1).unwrap();
+        assert_eq!(status(&seedvr2(2, None)), Status::Ready);
+        assert_eq!(status(&seedvr2(4, None)), Status::Changed);
+        assert_eq!(status(&seedvr2(2, Some(2160))), Status::Changed);
+
+        // The window leaves the encoder's delay at -1, the command line at 0:
+        // neither sets one. A real delay is another encoding.
+        let (window, command_line) = (EncoderConfig::default(), EncoderConfig { delay: 0, ..EncoderConfig::default() });
+        assert_eq!(window.delay, -1);
+        write_marker(&input, &output, &seedvr2(2, Some(2160)), &window, 1).unwrap();
+        assert_eq!(super::status(&input, &output, &seedvr2(1, Some(2160)), &command_line), Status::Ready);
+        write_marker(&input, &output, &seedvr2(1, Some(2160)), &command_line, 1).unwrap();
+        assert_eq!(super::status(&input, &output, &seedvr2(2, Some(2160)), &window), Status::Ready);
+        let delayed = EncoderConfig { delay: 40, ..EncoderConfig::default() };
+        assert_eq!(super::status(&input, &output, &seedvr2(1, Some(2160)), &delayed), Status::Changed);
+        write_marker(&input, &output, &seedvr2(1, Some(2160)), &delayed, 1).unwrap();
+        assert_eq!(super::status(&input, &output, &seedvr2(1, Some(2160)), &delayed), Status::Ready);
+        assert_eq!(super::status(&input, &output, &seedvr2(1, Some(2160)), &window), Status::Changed);
+        let other_quality = EncoderConfig { extra_opts: vec![("crf".into(), "20".into())], ..EncoderConfig::default() };
+        assert_eq!(super::status(&input, &output, &seedvr2(1, Some(2160)), &other_quality), Status::Changed);
+
+        // Another input is never continued.
+        write_marker(&input, &output, &seedvr2(2, Some(2160)), &enc_cfg, 1).unwrap();
+        std::fs::write(&input, b"another input").unwrap();
+        assert_eq!(status(&seedvr2(2, Some(2160))), Status::Changed);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

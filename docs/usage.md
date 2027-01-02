@@ -88,6 +88,14 @@ What to know:
   unfinished, and is removed when the run completes. With other settings
   `--resume` refuses instead of replacing hours of work; without `--resume`
   the output is replaced, as always.
+- Everything a continued run needs is in those two files, so the program can
+  be closed and the computer restarted in between. A run started in the
+  window can be continued on the command line and the other way round: "Log"
+  in the window shows the command line its choices stand for.
+- The window does not keep its choices from one start to the next: set them
+  as they were, with the same output file. If it then says the file is an
+  unfinished run started with other choices, one of them differs. Press
+  Cancel and correct it; Overwrite would replace the unfinished file.
 - After a stop (Stop, `q`, Ctrl+C) every finished frame is in the file. After
   a crash or a power cut, the last frames the encoder was still holding are
   missing, up to about a hundred with `libx264`; they are done again.
