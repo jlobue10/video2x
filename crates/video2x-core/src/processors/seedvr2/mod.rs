@@ -61,8 +61,8 @@ const DIT_OVERLAP: usize = 16;
 /// Free video memory the model needs at its default settings (measured at
 /// 1080p): on CUDA alone, and with the VAE compiled by TensorRT, whose
 /// engines keep their working memory while the transformer runs.
-const CUDA_MEMORY: u64 = 17 << 30;
-const TENSORRT_MEMORY: u64 = 24 << 30;
+pub const CUDA_MEMORY: u64 = 17 << 30;
+pub const TENSORRT_MEMORY: u64 = 24 << 30;
 
 /// Number of frames the model sees for `frames` real ones: 4n + 1, at least 5.
 pub fn padded_frame_count(frames: usize) -> usize {
@@ -703,6 +703,16 @@ pub struct SeedVr2 {
     engine: Engine,
     clips: Clips,
     depth: Depth,
+    runs_on: String,
+}
+
+/// What a loaded model runs on, in words for the user.
+fn runs_on_text(provider: ActiveProvider, tensorrt: bool) -> String {
+    if tensorrt {
+        format!("{} with TensorRT", provider.label())
+    } else {
+        provider.label().to_owned()
+    }
 }
 
 impl SeedVr2 {
@@ -755,6 +765,7 @@ impl SeedVr2 {
             },
             clips: Clips::new(*clip_frames as usize, *clip_overlap as usize),
             depth: Depth::Eight,
+            runs_on: runs_on_text(provider, tensorrt),
         })
     }
 
@@ -1115,6 +1126,10 @@ impl ImageFilter for SeedVr2 {
         }
     }
 
+    fn runs_on(&self) -> Option<String> {
+        Some(self.runs_on.clone())
+    }
+
     fn set_cancel(&mut self, cancel: Cancel) {
         self.engine.model.cancel = Some(cancel);
     }
@@ -1143,6 +1158,13 @@ impl ImageFilter for SeedVr2 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_the_model_runs_on_is_put_in_words() {
+        assert_eq!(runs_on_text(ActiveProvider::Cuda, true), "CUDA with TensorRT");
+        assert_eq!(runs_on_text(ActiveProvider::Cuda, false), "CUDA");
+        assert_eq!(runs_on_text(ActiveProvider::Cpu, false), "CPU");
+    }
 
     #[test]
     fn frame_counts_follow_the_vae() {

@@ -45,6 +45,12 @@ pub trait ImageFilter {
         Depth::Eight
     }
 
+    /// What the model runs on, in words for the user ("CUDA with TensorRT"),
+    /// when the filter has a choice that is worth telling.
+    fn runs_on(&self) -> Option<String> {
+        None
+    }
+
     /// Let the filter give up work in progress when the run is stopped. A
     /// `push` that was given up returns no images.
     fn set_cancel(&mut self, _cancel: Cancel) {}

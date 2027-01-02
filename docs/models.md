@@ -128,6 +128,12 @@ are in the `onnxruntime` folder and at least 24 GB of video memory is free;
 otherwise SeedVR2 runs as before. `--onnx-provider tensorrt` and
 `--onnx-provider cuda` force one or the other.
 
+There is nothing to switch on. The window says below the SeedVR2 choice
+whether a run started now would use TensorRT, and how much video memory is
+free when that is what stands in the way; while a run is going, the line below
+the progress bar says "Running on CUDA with TensorRT" or "without TensorRT".
+On the command line the same is in the log line that starts with `SeedVR2:`.
+
 The first run with a tile size compiles the VAE, which takes a few minutes and
 is announced in the log. The result is kept in `tensorrt-cache` inside the
 model folder (about 2 GB) and reused from then on; a new GPU, driver or

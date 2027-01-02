@@ -18,6 +18,7 @@ Version 7 is a rewrite of the program in Rust (`crates/`). The C++ sources are g
 - Stopping a SeedVR2 run takes effect within about a second instead of at the end of the clip in progress.
 - The programs download what SeedVR2 and the `onnx` processor need (ONNX Runtime with the NVIDIA CUDA libraries, the SeedVR2 model, and TensorRT on request): a Download button in the window, `--download seedvr2|onnx|tensorrt` on the command line. Downloads are checked against fixed checksums and continue where they ended after an interruption.
 - SeedVR2 runs its encoder and decoder through TensorRT when TensorRT is installed and 24 GB of video memory is free: about 1.7 times the speed (0.7 fps instead of 0.4 at 1080p on an RTX 5090) for the same picture.
+- The window says whether a SeedVR2 run uses TensorRT: below the choice before a run (with the free video memory when too little of it is free), and below the progress bar while one is going.
 - 16-bit frames inside the pipeline, so sources with more than 8 bits keep their precision through the ONNX processors.
 - With only `-w` or only `-h`, the other side keeps the shape of the source.
 - `scripts/package-windows.sh` builds a self-contained Windows folder and zip.

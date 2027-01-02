@@ -29,6 +29,8 @@ pub struct App {
     /// Encoders this build's FFmpeg has.
     codecs: Vec<Codec>,
     job: Option<Job>,
+    /// TensorRT was installed when the job started.
+    tensorrt_installed: bool,
     outcome: Option<Outcome>,
     /// A problem with the choices, shown beside the Start button.
     problem: Option<String>,
@@ -88,6 +90,7 @@ impl App {
             devices,
             codecs,
             job: None,
+            tensorrt_installed: false,
             outcome: None,
             problem: None,
             overwrite_pending: None,
@@ -183,6 +186,7 @@ impl App {
             log::info!("{line}");
         }
         let ctx = ctx.clone();
+        self.tensorrt_installed = tensorrt_installed();
         self.job = Some(Job::start(&input, &output, processor, encoder, resume, move || ctx.request_repaint()));
     }
 
@@ -306,6 +310,74 @@ struct Readiness {
     needs: Option<Needs>,
     /// TensorRT, when the mode runs and this GPU would gain from it.
     tensorrt: Option<Needs>,
+    /// Which path a run started now takes, when the mode has more than one.
+    path: Option<PathNote>,
+}
+
+/// A sentence about the path a run takes; `warn` when it is not the fast one.
+#[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(not(feature = "onnx"), allow(dead_code))]
+struct PathNote {
+    text: String,
+    warn: bool,
+}
+
+/// What a SeedVR2 run started now would get, given the free video memory in
+/// bytes (`None` when the driver gave no answer) and whether TensorRT is
+/// installed. `None` when there is nothing worth saying.
+#[cfg(feature = "onnx")]
+fn seedvr2_note(free: Option<u64>, tensorrt: bool) -> Option<PathNote> {
+    use processors::seedvr2::{CUDA_MEMORY, TENSORRT_MEMORY};
+    const CLOSE: &str = "Closing other programs that use the GPU frees memory.";
+    let gib = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
+    let warn = |text: String| Some(PathNote { text, warn: true });
+    match free {
+        Some(free) if free < CUDA_MEMORY => warn(format!(
+            "Only {:.1} GB of video memory is free now, and SeedVR2 needs about {:.0} GB: a run started now would be \
+             very slow or fail. {CLOSE}",
+            gib(free),
+            gib(CUDA_MEMORY)
+        )),
+        Some(free) if tensorrt && free < TENSORRT_MEMORY => warn(format!(
+            "NVIDIA TensorRT is installed, but it needs {:.0} GB of free video memory and {:.1} GB is free now. A \
+             run started now takes the slower path. {CLOSE}",
+            gib(TENSORRT_MEMORY),
+            gib(free)
+        )),
+        Some(_) if tensorrt => Some(PathNote {
+            text: "NVIDIA TensorRT is installed and is used by itself: runs take the faster path.".to_owned(),
+            warn: false,
+        }),
+        None if tensorrt => warn(
+            "NVIDIA TensorRT is installed, but the free video memory of this GPU could not be read, so runs take \
+             the slower path."
+                .to_owned(),
+        ),
+        _ => None,
+    }
+}
+
+/// Whether the TensorRT libraries are where ONNX Runtime finds them.
+fn tensorrt_installed() -> bool {
+    #[cfg(feature = "onnx")]
+    {
+        processors::onnx::tensorrt_available(&video2x_core::config::OnnxRuntimeConfig::default())
+    }
+    #[cfg(not(feature = "onnx"))]
+    {
+        false
+    }
+}
+
+/// The line below the progress bar that says what the running model uses.
+fn runs_on_line(runs_on: &str, tensorrt_installed: bool) -> String {
+    if runs_on.contains("TensorRT") {
+        format!("Running on {runs_on}: the faster path.")
+    } else if tensorrt_installed {
+        format!("Running on {runs_on} without TensorRT: the slower path. The log says why.")
+    } else {
+        format!("Running on {runs_on}.")
+    }
 }
 
 /// The sentence that says what has to be downloaded.
@@ -350,13 +422,20 @@ fn readiness(mode: Mode, device: u32) -> Readiness {
         let size = download::missing_size(&components, &root);
         let started = components.iter().any(|c| download::is_unfinished(c, &root));
         let text = needs_text(&titles, size, started);
-        return Readiness { needs: Some(Needs { components, size, started, text, root }), tensorrt: None };
+        return Readiness { needs: Some(Needs { components, size, started, text, root }), ..Readiness::default() };
     }
 
     // TensorRT is worth offering for SeedVR2 on a GPU with the memory for it,
     // when the runtime is where downloads go (its libraries must sit beside it).
+    // Once it is there, say whether a run would use it: that depends on the
+    // video memory other programs leave free.
     let mut ready = Readiness::default();
-    if mode == Mode::SeedVr2 && !onnx::tensorrt_available(&video2x_core::config::OnnxRuntimeConfig::default()) {
+    let installed = tensorrt_installed();
+    if mode == Mode::SeedVr2 {
+        let free = processors::gpumem::nvidia_memory(device).map(|memory| memory.free);
+        ready.path = seedvr2_note(free, installed);
+    }
+    if mode == Mode::SeedVr2 && !installed {
         let beside_runtime = onnx::locate_runtime(None)
             .ok()
             .and_then(|library| {
@@ -387,7 +466,7 @@ fn readiness(mode: Mode, _device: u32) -> Readiness {
         return Readiness::default();
     }
     let text = "This build does not include the ONNX processors.".to_owned();
-    Readiness { needs: Some(Needs { text, ..Needs::default() }), tensorrt: None }
+    Readiness { needs: Some(Needs { text, ..Needs::default() }), ..Readiness::default() }
 }
 
 fn reveal(path: &Path) {
@@ -494,10 +573,19 @@ impl App {
     /// Below the mode's description: what it still needs, with the button
     /// that downloads it.
     fn download_offer(&mut self, ui: &mut egui::Ui) {
-        if !self.settings.mode.needs_onnx_runtime() || self.fetch.is_some() {
+        // While a job runs its own model fills the video memory, so what is
+        // free says nothing; the line below the progress bar tells the path.
+        if !self.settings.mode.needs_onnx_runtime() || self.fetch.is_some() || self.job.is_some() {
             return;
         }
         let ready = self.readiness();
+        if let Some(note) = &ready.path {
+            if note.warn {
+                ui.colored_label(ui.visuals().warn_fg_color, &note.text);
+            } else {
+                ui.weak(&note.text);
+            }
+        }
         let required = ready.needs.is_some();
         let Some(needs) = ready.needs.or(ready.tensorrt) else { return };
         if required {
@@ -798,6 +886,9 @@ impl App {
                 text = format!("Picking up the earlier run…  {text}");
             }
             ui.label(text);
+            if let Some(runs_on) = job.runs_on() {
+                ui.weak(runs_on_line(&runs_on, self.tensorrt_installed));
+            }
             return;
         }
         if let Some(path) = &self.overwrite_pending {
@@ -910,5 +1001,35 @@ mod tests {
         assert_eq!(Needs { started: true, ..needs }.button(), "Continue the download (1.9 GB)");
         // The modes that do not use ONNX Runtime need nothing.
         assert_eq!(readiness(Mode::Rife, 0), Readiness::default());
+    }
+
+    #[test]
+    fn the_path_a_run_takes_is_put_in_words() {
+        // Enough free video memory: TensorRT is used, nothing to warn about.
+        let note = seedvr2_note(Some(27 << 30), true).unwrap();
+        assert!(!note.warn);
+        assert_eq!(note.text, "NVIDIA TensorRT is installed and is used by itself: runs take the faster path.");
+        assert!(!seedvr2_note(Some(24 << 30), true).unwrap().warn);
+
+        // Other programs hold too much for TensorRT: say how much is free.
+        let note = seedvr2_note(Some((19 << 30) + (1 << 29)), true).unwrap();
+        assert!(note.warn);
+        assert!(note.text.contains("needs 24 GB of free video memory and 19.5 GB is free now"), "{}", note.text);
+        assert!(seedvr2_note(None, true).unwrap().warn);
+
+        // Too little for the model at all, with or without TensorRT.
+        for tensorrt in [true, false] {
+            let note = seedvr2_note(Some((3 << 30) + (1 << 27)), tensorrt).unwrap();
+            assert!(note.warn);
+            assert!(note.text.starts_with("Only 3.1 GB of video memory is free now, and SeedVR2 needs about 17 GB"));
+        }
+
+        // Without TensorRT and with enough memory there is nothing to say.
+        assert_eq!(seedvr2_note(Some(19 << 30), false), None);
+        assert_eq!(seedvr2_note(None, false), None);
+
+        assert_eq!(runs_on_line("CUDA with TensorRT", true), "Running on CUDA with TensorRT: the faster path.");
+        assert_eq!(runs_on_line("CUDA", true), "Running on CUDA without TensorRT: the slower path. The log says why.");
+        assert_eq!(runs_on_line("CUDA", false), "Running on CUDA.");
     }
 }

@@ -8,7 +8,7 @@ use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::atomic::{AtomicI64, AtomicU8, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::Duration;
 
@@ -42,9 +42,20 @@ pub struct Control {
     processed: AtomicI64,
     total: AtomicI64,
     resumed: AtomicI64,
+    runs_on: Mutex<Option<String>>,
 }
 
 impl Control {
+    /// What the model of the current run runs on ("CUDA with TensorRT"),
+    /// once it is loaded and when the processor says so.
+    pub fn runs_on(&self) -> Option<String> {
+        self.runs_on.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    fn set_runs_on(&self, runs_on: Option<String>) {
+        *self.runs_on.lock().unwrap_or_else(PoisonError::into_inner) = runs_on;
+    }
+
     pub fn state(&self) -> State {
         match self.state.load(Ordering::SeqCst) {
             1 => State::Running,
@@ -279,6 +290,7 @@ impl VideoProcessor {
         self.control.processed.store(0, Ordering::Relaxed);
         self.control.resumed.store(0, Ordering::Relaxed);
         self.control.total.store(0, Ordering::Relaxed);
+        self.control.set_runs_on(None);
         self.control.set(State::Running);
         let result = self.run(input, output);
         match &result {
@@ -328,6 +340,7 @@ impl VideoProcessor {
         if let ProcessorInstance::Filter(filter) = &mut processor {
             let control = Arc::clone(&self.control);
             filter.set_cancel(Arc::new(move || control.state() == State::Aborted));
+            self.control.set_runs_on(filter.runs_on());
         }
         log::info!(
             "Input: {}x{} {} at {:.3} fps; output: {}x{}",
@@ -869,5 +882,15 @@ mod tests {
         c.set(State::Completed);
         c.abort();
         assert_eq!(c.state(), State::Completed);
+    }
+
+    #[test]
+    fn control_carries_what_the_model_runs_on() {
+        let c = Control::default();
+        assert_eq!(c.runs_on(), None);
+        c.set_runs_on(Some("CUDA with TensorRT".into()));
+        assert_eq!(c.runs_on().as_deref(), Some("CUDA with TensorRT"));
+        c.set_runs_on(None);
+        assert_eq!(c.runs_on(), None);
     }
 }

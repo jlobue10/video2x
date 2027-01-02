@@ -164,6 +164,11 @@ impl Job {
         self.control.abort();
     }
 
+    /// What the model runs on, once it is loaded and when there is a choice.
+    pub fn runs_on(&self) -> Option<String> {
+        self.control.runs_on()
+    }
+
     pub fn progress(&self) -> Progress {
         Progress {
             processed: self.control.processed_frames(),
